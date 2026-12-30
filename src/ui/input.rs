@@ -3,11 +3,10 @@
 use std::ops::Range;
 
 use gpui::{
-    App, Bounds, ClipboardKind, Context, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, GlobalElementId, InspectorElementId,
-    KeyDownEvent, LayoutId, PaintQuad, Pixels, Point, ShapedLine, SharedString, Style, TextAlign,
-    TextRun, UTF16Selection, UnderlineStyle, Window, div, fill, point, prelude::*, px, relative,
-    size,
+    App, Bounds, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler, EventEmitter,
+    FocusHandle, GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, PaintQuad, Pixels,
+    Point, ShapedLine, SharedString, Style, TextAlign, TextRun, UTF16Selection, UnderlineStyle,
+    Window, div, fill, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -71,10 +70,10 @@ impl TextInput {
                 self.replace(self.word_start(cursor)..cursor, "", window, cx)
             }
             "v" if command => {
-                if let Some(text) = cx
-                    .read_clipboard(ClipboardKind::Standard)
-                    .and_then(|item| item.text())
-                {
+                // The replacement doesn't exist in the gpui release the crates.io build uses.
+                #[allow(deprecated)]
+                let item = cx.read_from_clipboard();
+                if let Some(text) = item.and_then(|item| item.text()) {
                     let line = text.lines().next().unwrap_or_default();
                     self.replace(cursor..cursor, line, window, cx);
                 }

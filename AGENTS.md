@@ -447,8 +447,9 @@ to check.
 ## futae
 
 - `src/core` must not depend on gpui. It holds everything that can be tested without a window.
-- gpui is a git dependency pinned to one revision, in three places in `Cargo.toml` that must agree. The 0.3.0 release can't drag files out on Windows. This also keeps `publish = false`.
+- gpui is a git dependency pinned to one revision, in three places in `Cargo.toml` that must agree. The `version` next to it is what the crates.io build uses, so the code has to compile with both. That release can't drag files out on Windows. Drop the git part once a release can.
 - `trash` is unmaintained and pinned to its last release. Only `src/core/trash.rs` may use it.
 - File operations follow the rules at the top of `src/core/ops.rs`: never overwrite, never leave a partial file under a real name, prefer the trash over deleting.
 - The Explorer menu and file jobs run on their own threads. Neither may block gpui's thread.
 - User-facing text is English.
+- `assets/icon.ico` and `icon.png` are rendered from `icon.svg`; `logo.svg` repeats its shapes. Change them together.

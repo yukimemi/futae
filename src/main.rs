@@ -74,6 +74,7 @@ fn main() {
                 title: Some("futae".into()),
                 ..Default::default()
             }),
+            app_id: Some("futae".into()),
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {

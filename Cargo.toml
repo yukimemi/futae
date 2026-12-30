@@ -1,22 +1,23 @@
 [package]
 name = "futae"
-version = "0.1.0"
+version = "0.0.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Keyboard-driven two-pane file manager with vim keys"
 license = "MIT"
 repository = "https://github.com/yukimemi/futae"
 readme = "README.md"
-# crates.io rejects git dependencies. Lift this once a gpui release has file drag-out on Windows.
-publish = false
+include = ["/Cargo.toml", "/Cargo.lock", "/README.md", "/LICENSE", "/NOTICE", "/build.rs", "/src/**", "/assets/**"]
 
 [dependencies]
 anyhow = "1.0.105"
 async-channel = "2"
 clap = { version = "4.6.10", features = ["derive"] }
 dirs = "6"
-gpui = { git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37" }
-gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37", features = ["font-kit", "wayland", "x11"] }
+# Builds from this repository use the git revision. The crate on crates.io falls back to the
+# release, which can't drag files out of the window on Windows.
+gpui = { version = "0.3.0", git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37" }
+gpui_platform = { version = "0.3.0", git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37", features = ["font-kit", "wayland", "x11"] }
 jiff = "1"
 kiri-migemo = "0.13.1"
 natord = "1.0.9"
@@ -47,8 +48,11 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
-gpui = { git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37", features = ["test-support"] }
+gpui = { version = "0.3.0", git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37", features = ["test-support"] }
 tempfile = "3.27"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1.34"
 
 [profile.dev.package."*"]
 opt-level = 2

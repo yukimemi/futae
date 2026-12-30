@@ -1,5 +1,7 @@
 # futae (二重)
 
+![futae](assets/logo.svg)
+
 A keyboard-driven two-pane file manager with vim keys, for Windows, macOS and Linux. Built with Rust and [GPUI](https://gpui.rs/).
 
 The screen is two file lists and a log, in the tradition of あふｗ. The keys follow vim and [vifm](https://vifm.info/).
@@ -11,9 +13,17 @@ The screen is two file lists and a log, in the tradition of あふｗ. The keys 
 - **Drag and drop** between the panes and to and from other programs.
 - **The Explorer context menu**, by right click or `\` (Windows).
 
-## Build
+## Install
 
 futae is at an early stage and has only been tried on Windows so far.
+
+Download a binary for Windows (x86-64), macOS (Apple silicon) or Linux (x86-64) from [GitHub Releases](https://github.com/yukimemi/futae/releases/latest), or build it:
+
+```sh
+cargo install futae --locked
+```
+
+The crates.io version is built with the released GPUI, which can't drag files to other programs on Windows yet. The binaries on GitHub Releases can, and so can a build from this repository:
 
 ```sh
 cargo build --release --locked
