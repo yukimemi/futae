@@ -30,7 +30,7 @@ renamore = "0.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
 tempfile = "3.27"
 teravars = { version = "0.14.0", features = ["merge"] }
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1.55.0", features = ["rt"] }
 toml = "1.2.3"
 # Upstream is unmaintained and 5.4.2 is its last release. Only src/core/trash.rs uses it.
 trash = "=5.4.2"
