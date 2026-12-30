@@ -266,6 +266,20 @@ impl Filer {
         .detach();
     }
 
+    /// Logs the version an update installed, once there is one.
+    pub fn announce_update(installed: Receiver<String>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            if let Ok(version) = installed.recv().await {
+                this.update(cx, |this, cx| {
+                    let line = format!("futae {version} is installed and runs from the next start");
+                    this.log(Level::Success, line, cx);
+                })
+                .ok();
+            }
+        })
+        .detach();
+    }
+
     fn job_finished(&mut self, report: Report, cx: &mut Context<Self>) {
         self.jobs.finished();
         // The last lines are the ones that stay visible, so the summary goes last.

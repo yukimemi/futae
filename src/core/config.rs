@@ -24,6 +24,7 @@ pub struct Config {
     pub font_size: f32,
     pub preview_font_family: Option<String>,
     pub icons: bool,
+    pub auto_update: bool,
     pub bookmarks: BTreeMap<char, String>,
     pub keys: BTreeMap<String, String>,
 }
@@ -41,6 +42,7 @@ impl Default for Config {
             font_size: 14.,
             preview_font_family: None,
             icons: true,
+            auto_update: true,
             bookmarks: BTreeMap::new(),
             keys: BTreeMap::new(),
         }
@@ -146,17 +148,19 @@ mod tests {
         }
     }
 
-    /// The example in the README has to load.
+    /// The examples in the README have to load.
     #[test]
-    fn readme_example_is_valid() {
+    fn readme_examples_are_valid() {
         let readme = include_str!("../../README.md");
-        let example = readme
+        let examples: Vec<_> = readme
             .split("```toml\n")
-            .nth(1)
-            .unwrap()
-            .split("```")
-            .next()
-            .unwrap();
-        read(example).unwrap();
+            .skip(1)
+            .map(|rest| read(rest.split("```").next().unwrap()).unwrap())
+            .collect();
+        let [_, templates] = &examples[..] else {
+            panic!("{} examples", examples.len())
+        };
+        assert!(templates.bookmarks[&'w'].ends_with("/work"));
+        assert!(!templates.bookmarks[&'s'].contains('{'));
     }
 }

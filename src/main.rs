@@ -3,6 +3,7 @@
 
 mod core;
 mod ui;
+mod update;
 
 use std::path::PathBuf;
 
@@ -28,12 +29,21 @@ struct Args {
     /// Config file to use instead of the default ones
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
+    /// Say whether there is a newer release, and exit
+    #[arg(long, exclusive = true)]
+    check_update: bool,
+    /// Install the newest release, and exit
+    #[arg(long, exclusive = true)]
+    self_update: bool,
 }
 
-fn main() {
+fn main() -> anyhow::Result<()> {
     #[cfg(windows)]
     attach_console();
     let args = Args::parse();
+    if args.check_update || args.self_update {
+        return update::run(args.check_update);
+    }
     let (config, keymap, warning) = match Config::load(args.config.as_deref())
         .and_then(|config| config.keymap().map(|keymap| (config, keymap)))
     {
@@ -66,6 +76,7 @@ fn main() {
         pick(args.right, &config.right, state.right),
     ];
 
+    let (updating, installed) = config.auto_update.then(update::Background::start).unzip();
     gpui_platform::application().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1200.), px(760.)), cx);
         let options = WindowOptions {
@@ -78,11 +89,22 @@ fn main() {
             ..Default::default()
         };
         cx.open_window(options, move |window, cx| {
-            cx.new(|cx| Filer::new(dirs, config, keymap, warning, window, cx))
+            cx.new(|cx| {
+                let filer = Filer::new(dirs, config, keymap, warning, window, cx);
+                if let Some(installed) = installed {
+                    Filer::announce_update(installed, cx);
+                }
+                filer
+            })
         })
         .detach_and_log_err(cx);
         cx.activate(true);
     });
+    // Not reached on macOS, where quitting ends the process.
+    if let Some(updating) = updating {
+        updating.finish();
+    }
+    Ok(())
 }
 
 /// Lets `--help` and errors reach the terminal futae was started from.

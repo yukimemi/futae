@@ -72,6 +72,12 @@ The preview takes the place of the other pane, but `gc` and `gm` still go to tha
 
 Undoing a copy moves it to the trash. On macOS, files in the trash have to be put back with the Finder.
 
+## Update
+
+futae looks for a new release in the background when it starts, at most once a day, and installs it without asking. The log says so, and the new version runs from the next start. `auto_update = false` in the config turns this off.
+
+`futae --check-update` only tells whether there is a newer release, and `futae --self-update` installs it right away. Updates are the binaries from GitHub Releases, also when futae was installed with Cargo.
+
 ## Configure
 
 futae reads `config.toml` from `%APPDATA%\futae` on Windows, `~/.config/futae` on Linux and `~/Library/Application Support/futae` on macOS. Everything is optional.
@@ -87,6 +93,7 @@ font_family = "Yu Gothic UI"
 font_size = 14
 preview_font_family = "BIZ UDGothic"
 icons = true
+auto_update = true
 
 [bookmarks]            # 'd goes to ~/dotfiles
 d = "~/dotfiles"
@@ -94,6 +101,17 @@ d = "~/dotfiles"
 [keys]                 # names as in the list below; "none" removes a key
 "<C-g>" = "trash"
 "q" = "none"
+```
+
+futae also merges `config.*.toml` and `config.local.toml` from the same directory over `config.toml`. The files are templates, read with [teravars](https://github.com/yukimemi/teravars), so one config can serve several machines:
+
+```toml
+[vars]
+work = '{{ home() }}/work'   # single quotes, because of the \ in Windows paths
+
+[bookmarks]
+w = '{{ vars.work }}'
+s = '{% if is_windows() %}C:/Windows{% else %}/usr{% endif %}'
 ```
 
 Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `create` `edit` `context-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
