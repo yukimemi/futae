@@ -208,12 +208,17 @@ fn bookmarks_are_set_listed_and_removed(cx: &mut TestAppContext) {
 fn names_edited_in_the_editor_are_applied_after_asking(cx: &mut TestAppContext) {
     let f = fixture();
     let (filer, mut cx) = open(&f, cx);
-    let save = |text: &str, cx: &mut VisualTestContext| {
+    let mut time = std::time::SystemTime::now();
+    let mut save = |text: &str, cx: &mut VisualTestContext| {
         let file = filer.read_with(cx, |filer, _| {
             let edit = filer.name_edit.as_ref().unwrap();
             edit.dir.path().join("rename.txt")
         });
         fs::write(&file, text).unwrap();
+        // Two saves in a test can be closer together than the clock of the file system ticks.
+        time += std::time::Duration::from_secs(1);
+        let saved = fs::File::options().write(true).open(&file).unwrap();
+        saved.set_modified(time).unwrap();
         for _ in 0..4 {
             cx.advance_clock(std::time::Duration::from_millis(400));
             cx.run_until_parked();
@@ -230,8 +235,11 @@ fn names_edited_in_the_editor_are_applied_after_asking(cx: &mut TestAppContext) 
     assert!(!asked(&cx), "refused");
     save("b.txt\na.txt\n議事録.txt\n", &mut cx);
     assert!(asked(&cx));
-    // Declined, then saved again with something else.
+    // Declined, then saved again as it is, then with something else.
     cx.simulate_keystrokes("n");
+    assert!(!asked(&cx));
+    save("b.txt\na.txt\n議事録.txt\n", &mut cx);
+    assert!(asked(&cx), "the same names can be saved again");
     let file = save("b.txt\na.txt\n新.txt\n", &mut cx);
     assert_eq!(names(&f.left), ["a.txt", "b.txt", "議事録.txt"]);
     cx.simulate_keystrokes("y");

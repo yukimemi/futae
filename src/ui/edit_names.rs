@@ -3,7 +3,12 @@
 //! What counts is that the file is saved, not that the editor exits: many hand the file to a
 //! window that is already open and return at once.
 
-use std::{fs, io, path::Path, path::PathBuf, process::Command, time::Duration};
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    process::Command,
+    time::{Duration, SystemTime},
+};
 
 use gpui::{Context, Task, Window};
 use tempfile::TempDir;
@@ -19,11 +24,19 @@ pub struct NameEdit {
     _watch: Task<()>,
 }
 
-fn write_list(text: &str) -> io::Result<(TempDir, PathBuf)> {
+/// A saved state of the list. The time tells when the same names were saved again.
+type Saved = (SystemTime, Vec<u8>);
+
+fn write_list(text: &str) -> io::Result<(TempDir, PathBuf, Saved)> {
     let dir = tempfile::Builder::new().prefix("futae-").tempdir()?;
     let file = dir.path().join("rename.txt");
     fs::write(&file, text)?;
-    Ok((dir, file))
+    let saved = read_list(&file)?;
+    Ok((dir, file, saved))
+}
+
+fn read_list(file: &Path) -> io::Result<Saved> {
+    Ok((fs::metadata(file)?.modified()?, fs::read(file)?))
 }
 
 impl Filer {
@@ -38,7 +51,8 @@ impl Filer {
         }
         let list = names::text(&paths)
             .and_then(|text| write_list(&text).map_err(|error| error.to_string()));
-        let (dir, file) = match list {
+        // Read before the editor starts, so that no save can be taken for the original.
+        let (dir, file, mut known) = match list {
             Ok(list) => list,
             Err(error) => return self.log(Level::Error, error, cx),
         };
@@ -51,25 +65,23 @@ impl Filer {
             cx,
         );
         let watch = cx.spawn_in(window, async move |this, cx| {
-            let mut known = fs::read(&file).ok();
             let mut last = None;
             loop {
                 cx.background_executor().timer(POLL).await;
                 let path = file.clone();
                 let read = cx
                     .background_executor()
-                    .spawn(async move { fs::read(path).ok() });
+                    .spawn(async move { read_list(&path).ok() });
                 let read = read.await;
                 // The same twice in a row: an editor may still be writing, or have moved the
                 // file away to replace it.
                 let settled = read == last;
                 last = read.clone();
-                if !settled || read.is_none() || read == known {
+                let Some(saved) = read.filter(|saved| settled && *saved != known) else {
                     continue;
-                }
-                let text =
-                    String::from_utf8_lossy(read.as_deref().unwrap_or_default()).into_owned();
-                known = read;
+                };
+                let text = String::from_utf8_lossy(&saved.1).into_owned();
+                known = saved;
                 let paths = paths.clone();
                 let plan = cx
                     .background_executor()

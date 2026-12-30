@@ -37,8 +37,13 @@ fn key(path: &Path) -> String {
 /// The renames the edited text asks for. Lines belong to files by their position, so none may be
 /// added or removed.
 pub fn plan(paths: &[PathBuf], edited: &str) -> Result<Vec<Rename>, String> {
-    let edited = edited.trim_start_matches('\u{feff}');
     let mut lines: Vec<_> = edited.lines().collect();
+    // Some editors put a byte order mark at the start of the file.
+    if let (Some(line), Some(path)) = (lines.first_mut(), paths.first())
+        && !name(path).starts_with('\u{feff}')
+    {
+        *line = line.strip_prefix('\u{feff}').unwrap_or(line);
+    }
     while lines.len() > paths.len() && lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
     }
@@ -100,6 +105,8 @@ mod tests {
             plan(&paths, "\u{feff}a\n議"),
             Ok(vec![(path("b"), path("議"))])
         );
+        let marked = [path("\u{feff}a")];
+        assert_eq!(plan(&marked, &text(&marked).unwrap()), Ok(vec![]));
         assert_eq!(plan(&paths, "b\na").unwrap().len(), 2, "a swap");
         for edited in ["a", "a\nb\nc", "x\nx", "a\n", "a\n../b", "a\nother", "b\nb"] {
             assert!(plan(&paths, edited).is_err(), "{edited:?}");
