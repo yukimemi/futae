@@ -1,6 +1,6 @@
 //! Updates from GitHub releases, through kaishin.
 
-use std::{fs, path::Path, sync::mpsc, time::Duration};
+use std::{sync::mpsc, time::Duration};
 
 use anyhow::{Context, Result};
 use async_channel::Receiver;
@@ -78,10 +78,6 @@ impl Background {
 }
 
 fn update() -> Result<Option<String>> {
-    let exe = std::env::current_exe().context("locating the running executable")?;
-    if let Some(dir) = exe.parent() {
-        remove_replaced(dir);
-    }
     // Not next to the config, where kaishin would put it.
     let state = dirs::data_local_dir()
         .context("no data directory")?
@@ -90,40 +86,4 @@ fn update() -> Result<Option<String>> {
     let checker = Checker::new("futae", options()).state_path(state);
     let installed = runtime()?.block_on(checker.auto_update())?;
     Ok(installed.map(|release| release.tag_name))
-}
-
-/// Windows can't delete a running program, so an update moves it aside. kaishin tries to delete it
-/// for a while, but futae can stay open for longer than that.
-fn remove_replaced(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with(".futae.") && name.ends_with(".__relocated__.exe") {
-            // Fails while another window still runs it.
-            fs::remove_file(entry.path()).ok();
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_replaced_executables_are_removed() {
-        let dir = tempfile::tempdir().unwrap();
-        let old = ".futae.12.34.__relocated__.exe";
-        let others = ["futae.exe", ".other.12.34.__relocated__.exe"];
-        for name in others.into_iter().chain([old]) {
-            fs::write(dir.path().join(name), "").unwrap();
-        }
-        remove_replaced(dir.path());
-        assert!(!dir.path().join(old).exists());
-        for name in others {
-            assert!(dir.path().join(name).exists(), "{name}");
-        }
-    }
 }

@@ -77,7 +77,7 @@ Undoing a copy moves it to the trash. On macOS, files in the trash have to be pu
 
 ## Update
 
-futae looks for a new release in the background when it starts, at most once a day, and installs it without asking. The log says so, and the new version runs from the next start. `auto_update = false` in the config turns this off.
+futae looks for a new release in the background when it starts, at most once a day, and installs it without asking. The log says so, and the new version runs from the next start. `auto_update = false` in the config turns this off. If the config fails to load, futae skips automatic updates.
 
 `futae --check-update` only tells whether there is a newer release, and `futae --self-update` installs it right away. Updates are the binaries from GitHub Releases, also when futae was installed with Cargo.
 
