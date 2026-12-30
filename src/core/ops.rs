@@ -12,20 +12,24 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
+use serde::Deserialize;
+
 use super::{
     items,
     names::{Rename, waits_for_another},
     trash::{self, Trashed},
 };
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     Copy,
     Move,
 }
 
 /// What to do when the destination already has a file of that name.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
 pub enum Conflict {
     Skip,
     Replace,
@@ -128,7 +132,8 @@ impl Job {
                 conflict,
             } => {
                 if mode == Mode::Copy {
-                    run.progress.total = sources.iter().map(|source| tree_size(source)).sum();
+                    run.progress.total =
+                        sources.iter().map(|source| tree_size(source, cancel)).sum();
                 }
                 run.each(sources, |run, source| {
                     run.transfer(source, &dest, mode, conflict)
@@ -386,7 +391,7 @@ impl Run<'_> {
     }
 
     fn move_by_copy(&mut self, source: &Path, target: &Path, replace: bool) -> io::Result<()> {
-        self.progress.total += tree_size(source);
+        self.progress.total += tree_size(source, self.cancel);
         let dest = target
             .parent()
             .ok_or_else(|| invalid("no parent directory"))?;
@@ -661,7 +666,7 @@ pub fn exists(path: &Path) -> bool {
 }
 
 /// Whether `source` sits directly in `dir`, however either is spelled.
-pub fn is_in(source: &Path, dir: &Path) -> bool {
+fn is_in(source: &Path, dir: &Path) -> bool {
     match (source.parent().map(Path::canonicalize), dir.canonicalize()) {
         (Some(Ok(parent)), Ok(dir)) => parent == dir,
         _ => false,
@@ -704,7 +709,11 @@ fn free_name(path: &Path) -> PathBuf {
         .expect("some number is free")
 }
 
-fn tree_size(path: &Path) -> u64 {
+/// Stops counting once cancelled, so that a cancelled job doesn't walk the sources first.
+fn tree_size(path: &Path, cancel: &AtomicBool) -> u64 {
+    if cancel.load(Ordering::Relaxed) {
+        return 0;
+    }
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return 0;
     };
@@ -712,7 +721,8 @@ fn tree_size(path: &Path) -> u64 {
         fs::read_dir(path).map_or(0, |entries| {
             entries
                 .flatten()
-                .map(|entry| tree_size(&entry.path()))
+                .take_while(|_| !cancel.load(Ordering::Relaxed))
+                .map(|entry| tree_size(&entry.path(), cancel))
                 .sum()
         })
     } else if metadata.is_symlink() {
@@ -720,6 +730,38 @@ fn tree_size(path: &Path) -> u64 {
     } else {
         metadata.len()
     }
+}
+
+/// The names in `dest` that `sources` would collide with. A file that is in there already isn't one.
+pub fn taken(sources: &[PathBuf], dest: &Path) -> Vec<String> {
+    sources
+        .iter()
+        .filter_map(|source| {
+            let name = source.file_name()?;
+            let taken = exists(&dest.join(name)) && !is_in(source, dest);
+            taken.then(|| name.to_string_lossy().into_owned())
+        })
+        .collect()
+}
+
+/// Creates what the user typed: a file, or a directory if `dir` or with a trailing `/`.
+pub fn create(parent: &Path, typed: &str, dir: bool) -> io::Result<Job> {
+    let name = typed.trim_end_matches(['/', '\\']);
+    check_name(name)?;
+    Ok(Job::Create {
+        path: parent.join(name),
+        dir: dir || name != typed,
+    })
+}
+
+/// `None` if the name stays the same.
+pub fn rename(from: &Path, name: &str) -> io::Result<Option<Job>> {
+    check_name(name)?;
+    let to = from.with_file_name(name);
+    Ok((to != from).then(|| Job::Rename {
+        from: from.to_path_buf(),
+        to,
+    }))
 }
 
 /// Checks a name typed by the user.

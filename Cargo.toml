@@ -1,6 +1,6 @@
 [package]
 name = "futae"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Keyboard-driven two-pane file manager with vim keys"
@@ -29,6 +29,7 @@ pollster = "1.0.3"
 regex = "1.13.2"
 renamore = "0.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 tempfile = "3.27"
 teravars = { version = "0.14.0", features = ["merge"] }
 tokio = { version = "1.55.0", features = ["rt"] }

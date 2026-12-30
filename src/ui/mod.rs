@@ -759,14 +759,7 @@ impl Filer {
             return;
         }
         let check = cx.background_executor().spawn(async move {
-            let conflicts: Vec<String> = sources
-                .iter()
-                .filter_map(|source| {
-                    let name = source.file_name()?;
-                    let taken = ops::exists(&dest.join(name)) && !ops::is_in(source, &dest);
-                    taken.then(|| name.to_string_lossy().into_owned())
-                })
-                .collect();
+            let conflicts = ops::taken(&sources, &dest);
             (sources, dest, conflicts)
         });
         cx.spawn(async move |this, cx| {
@@ -899,25 +892,17 @@ impl Filer {
             (_, None) => {}
             (TextPrompt::Search { .. }, Some(_)) => {}
             (TextPrompt::Command, Some(line)) => self.command(line, cx),
-            (TextPrompt::Rename(from), Some(name)) => {
-                let to = from.with_file_name(name);
-                match ops::check_name(name) {
-                    Err(error) => self.log(Level::Error, format!("{name:?}: {error}"), cx),
-                    Ok(()) if to != from => self.jobs.push(Job::Rename { from, to }),
-                    Ok(()) => {}
-                }
-            }
+            (TextPrompt::Rename(from), Some(name)) => match ops::rename(&from, name) {
+                Ok(job) => job.into_iter().for_each(|job| self.jobs.push(job)),
+                Err(error) => self.log(Level::Error, format!("{name:?}: {error}"), cx),
+            },
             (TextPrompt::Create(dir), Some(typed)) => self.create(&dir, typed, false, cx),
         }
     }
 
     fn create(&mut self, parent: &Path, typed: &str, dir: bool, cx: &mut Context<Self>) {
-        let name = typed.trim_end_matches(['/', '\\']);
-        match ops::check_name(name) {
-            Ok(()) => self.jobs.push(Job::Create {
-                path: parent.join(name),
-                dir: dir || name != typed,
-            }),
+        match ops::create(parent, typed, dir) {
+            Ok(job) => self.jobs.push(job),
             Err(error) => self.log(Level::Error, format!("{typed:?}: {error}"), cx),
         }
     }

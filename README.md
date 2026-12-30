@@ -12,6 +12,7 @@ The screen is two file lists and a log, in the tradition of あふｗ. The keys 
 - **Explorer's icons**, including those of each program (Windows). Other systems get plain file and folder icons.
 - **Works in the background.** Copies and moves queue up with a progress bar while you keep browsing.
 - **Your fuzzy finder.** A key can start [kiri](https://github.com/yukimemi/kiri), fzf or zoxide and go to what you choose.
+- **In Neovim too**, as a file tree: [futae.nvim](https://github.com/yukimemi/futae.nvim).
 - **Japanese search.** `/giji` finds `議事録.txt`, through Migemo.
 - **Drag and drop** between the panes and to and from other programs.
 - **The Explorer context menu** (Windows), by right click or `\`. For the directory itself (New, Paste, ...), right-click the empty space, `Shift`+right-click anywhere, or press `|`. Hold `Ctrl` for the extended menu.
@@ -139,6 +140,17 @@ The command is run by `cmd` on Windows and `sh` elsewhere. `terminal` sets the p
 ### Keys
 
 Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `file-manager` `context-menu` `folder-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `log` `help` `quit`.
+
+## Use from an editor
+
+`futae --serve` opens no window and answers requests on standard input, one JSON object per line. [futae.nvim](https://github.com/yukimemi/futae.nvim) uses it.
+
+```
+{"id": 1, "method": "tree", "root": "/home/me/src", "open": ["/home/me/src/futae"]}
+{"id": 2, "method": "rename", "from": "/home/me/src/a.txt", "name": "b.txt"}
+```
+
+Each request gets a reply with its `id` and a `result` or an `error`. File operations are queued, and a `finished` event with their `request` says how they went. The methods are described in [serve.rs](src/core/serve.rs).
 
 ## License
 
