@@ -36,6 +36,9 @@ struct Args {
     /// Install the newest release, and exit
     #[arg(long, exclusive = true)]
     self_update: bool,
+    /// Serve an editor over standard input and output instead of opening a window
+    #[arg(long, conflicts_with_all = ["left", "right"])]
+    serve: bool,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -44,6 +47,10 @@ fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     if args.check_update || args.self_update {
         return update::run(args.check_update);
+    }
+    if args.serve {
+        let config = Config::load(args.config.as_deref())?;
+        return core::serve::run(config, std::io::stdin().lock(), std::io::stdout());
     }
     let (config, keymap, warning) = startup_config(args.config.as_deref());
 

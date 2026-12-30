@@ -11,7 +11,9 @@ pub mod pane;
 pub mod pick;
 pub mod preview;
 pub mod search;
+pub mod serve;
 pub mod trash;
+pub mod tree;
 
 use std::path::{Path, PathBuf};
 
