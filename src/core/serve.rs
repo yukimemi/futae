@@ -2,12 +2,13 @@
 //!
 //! One JSON object per line. Requests have an `id` and a `method`, and each gets a reply with that
 //! `id` and either a `result` or an `error`. File operations are only queued by their request; how
-//! they went comes later, as a `finished` event with the `request` it is about. End of input cancels what is running and exits.
+//! they went comes later, as a `finished` event with the `request` it is about. Its `moved` has
+//! pairs of old and new paths, to be followed in their order. End of input cancels what is running and exits.
 
 use std::{
     collections::{HashSet, VecDeque},
     io::{BufRead, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     thread,
 };
@@ -234,6 +235,13 @@ impl<W: Write> Server<W> {
                     .into_iter()
                     .map(|rename| (absolute(&rename.from), rename.name))
                     .unzip();
+                // Two spellings of a path would hide that one is inside the other.
+                if let Some(path) = paths
+                    .iter()
+                    .find(|path| path.components().any(|part| part == Component::ParentDir))
+                {
+                    anyhow::bail!("nothing renamed: {} has a `..`", path.display());
+                }
                 let renames = names::plan_names(&paths, &names).map_err(anyhow::Error::msg)?;
                 if renames.is_empty() {
                     return Ok(Answer::Value(json!({ "queued": false })));

@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use super::{
     items,
-    names::{Rename, key, waits_for_another},
+    names::{Rename, key, leaving, waits_for_another},
     trash::{self, Trashed},
 };
 
@@ -245,9 +245,10 @@ impl Run<'_> {
     }
 
     fn rename_level(&mut self, renames: &[Rename]) {
+        let leaving = leaving(renames);
         let (waiting, free): (Vec<_>, Vec<_>) = renames
             .iter()
-            .partition(|rename| waits_for_another(renames, rename));
+            .partition(|rename| waits_for_another(&leaving, rename));
         // Everything whose new name is still in use steps aside first. Then all names are free.
         let mut aside = Vec::new();
         for (from, to) in waiting {

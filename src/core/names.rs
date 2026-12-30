@@ -62,8 +62,12 @@ pub fn plan_names(paths: &[PathBuf], lines: &[impl AsRef<str>]) -> Result<Vec<Re
     }
     let mut renames = Vec::new();
     let mut taken = HashSet::new();
+    let mut listed = HashSet::new();
     for (path, line) in paths.iter().zip(lines) {
         let line = line.as_ref();
+        if !listed.insert(path) {
+            return Err(format!("nothing renamed: {:?} is listed twice", name(path)));
+        }
         let to = if line == name(path) {
             path.clone()
         } else {
@@ -77,7 +81,7 @@ pub fn plan_names(paths: &[PathBuf], lines: &[impl AsRef<str>]) -> Result<Vec<Re
             renames.push((path.clone(), to));
         }
     }
-    let leaving: HashSet<_> = renames.iter().map(|(from, _)| key(from)).collect();
+    let leaving = leaving(&renames);
     let blocked = renames
         .iter()
         .find(|(_, to)| !leaving.contains(&key(to)) && exists(to));
@@ -87,11 +91,16 @@ pub fn plan_names(paths: &[PathBuf], lines: &[impl AsRef<str>]) -> Result<Vec<Re
     }
 }
 
+/// The old names, for `waits_for_another`.
+pub fn leaving(renames: &[Rename]) -> HashSet<String> {
+    renames.iter().map(|(from, _)| key(from)).collect()
+}
+
 /// Whether the new name is still in use by a file that is renamed too, as when two names are
 /// swapped. Changing only the case of a name is not that.
-pub fn waits_for_another(renames: &[Rename], (from, to): &Rename) -> bool {
+pub fn waits_for_another(leaving: &HashSet<String>, (from, to): &Rename) -> bool {
     let to = key(to);
-    to != key(from) && renames.iter().any(|(other, _)| key(other) == to)
+    to != key(from) && leaving.contains(&to)
 }
 
 #[cfg(test)]
@@ -115,6 +124,7 @@ mod tests {
         let marked = [path("\u{feff}a")];
         assert_eq!(plan(&marked, &text(&marked).unwrap()), Ok(vec![]));
         assert_eq!(plan(&paths, "b\na").unwrap().len(), 2, "a swap");
+        assert!(plan(&[path("a"), path("a")], "x\ny").is_err());
         for edited in ["a", "a\nb\nc", "x\nx", "a\n", "a\n../b", "a\nother", "b\nb"] {
             assert!(plan(&paths, edited).is_err(), "{edited:?}");
         }
