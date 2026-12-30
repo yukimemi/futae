@@ -5,18 +5,21 @@ futae draws its own window, so a terminal recorder like VHS can't be used.
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
-import tempfile
 import time
 
 WIDTH, HEIGHT, CAPTION = 1100, 640, 44
 FPS = 12
+# The panes show where the files are, so not a random name.
+WORK = Path("/tmp/futae")
+MODIFIED = 1767603600  # 2026-01-05 09:00 UTC
 CONFIG = """
 auto_update = false
 font_family = "Noto Sans CJK JP"
 preview_font_family = "Noto Sans Mono CJK JP"
-font_size = 16
+font_size = 18
 """
 OPENBOX = """<?xml version="1.0"?>
 <openbox_config xmlns="http://openbox.org/3.4/rc">
@@ -179,9 +182,9 @@ def verify(path):
 
 def main():
     binary, output = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
-    with tempfile.TemporaryDirectory() as directory:
-        work = Path(directory)
-        home = work / "home"
+    work, home = WORK, WORK / "home"
+    work.mkdir()
+    try:
         for name, text in FILES.items():
             file = home / name
             file.parent.mkdir(parents=True, exist_ok=True)
@@ -192,6 +195,8 @@ def main():
                 f"gradients=s=960x640:c0={top}:c1={bottom}:x0=0:y0=0:x1=0:y1=640:nb_colors=2",
                 "-frames:v", "1", str(home / name),
             ], check=True)
+        for path in home.rglob("*"):
+            os.utime(path, (MODIFIED, MODIFIED))
         config, openbox = work / "config.toml", work / "openbox.xml"
         config.write_text(CONFIG, encoding="utf-8")
         openbox.write_text(OPENBOX, encoding="utf-8")
@@ -220,6 +225,8 @@ def main():
             for process in (app, manager):
                 process.terminate()
                 process.wait(timeout=10)
+    finally:
+        shutil.rmtree(work)
     verify(output)
 
 
