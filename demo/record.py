@@ -204,7 +204,7 @@ def main():
             [str(binary), "--config", str(config), str(home / "atlas"), str(home / "backup")], env=env)
         try:
             subprocess.run(
-                ["xdotool", "search", "--sync", "--onlyvisible", "--name", "^futae$"],
+                ["xdotool", "search", "--sync", "--onlyvisible", "--name", "^futae$", "windowactivate", "--sync"],
                 check=True, timeout=30)
             # The first frames, and the dictionary for romaji.
             time.sleep(4)
