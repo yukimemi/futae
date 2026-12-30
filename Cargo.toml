@@ -1,6 +1,6 @@
 [package]
 name = "futae"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Keyboard-driven two-pane file manager with vim keys"
@@ -36,6 +36,9 @@ toml = "1.2.3"
 # Upstream is unmaintained and 5.4.2 is its last release. Only src/core/trash.rs uses it.
 trash = "=5.4.2"
 unicode-segmentation = "1.14.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.192"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6.2"

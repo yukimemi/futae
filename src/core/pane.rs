@@ -49,11 +49,13 @@ pub fn list(dir: &Path, options: ListOptions) -> io::Result<Vec<Entry>> {
             }
             let path = entry.path();
             // A link to a directory is entered like one.
-            let is_dir = metadata.is_dir() || (metadata.is_symlink() && path.is_dir());
+            // Its size and time are the target's too, or changes to that would go unnoticed.
+            let target = metadata.is_symlink().then(|| fs::metadata(&path).ok());
+            let metadata = target.flatten().unwrap_or(metadata);
             Some(Entry {
                 name,
                 path,
-                is_dir,
+                is_dir: metadata.is_dir(),
                 size: metadata.len(),
                 modified: metadata.modified().ok(),
             })
@@ -87,14 +89,14 @@ fn compare(a: &Entry, b: &Entry, sort: SortKey) -> Ordering {
 }
 
 #[cfg(windows)]
-fn is_hidden(name: &str, metadata: &fs::Metadata) -> bool {
+pub fn is_hidden(name: &str, metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     const FILE_ATTRIBUTE_HIDDEN: u32 = 0x2;
     name.starts_with('.') || metadata.file_attributes() & FILE_ATTRIBUTE_HIDDEN != 0
 }
 
 #[cfg(not(windows))]
-fn is_hidden(name: &str, _: &fs::Metadata) -> bool {
+pub fn is_hidden(name: &str, _: &fs::Metadata) -> bool {
     name.starts_with('.')
 }
 
