@@ -24,7 +24,7 @@ jiff = "1.1.1"
 kaishin = "0.7.5"
 kiri-migemo = "0.13.1"
 natord = "1.0.9"
-pollster = "1"
+pollster = "1.0.3"
 regex = "1.13.2"
 renamore = "0.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -37,7 +37,7 @@ trash = "=5.4.2"
 unicode-segmentation = "1.13.3"
 
 [target.'cfg(windows)'.dependencies]
-raw-window-handle = "0.6"
+raw-window-handle = "0.6.2"
 windows = { version = "0.62", features = [
   "Win32_Foundation",
   "Win32_Graphics_Gdi",
