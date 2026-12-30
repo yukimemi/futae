@@ -55,6 +55,7 @@ Without directories futae opens the ones in the config, or the ones that were op
 | `D` | Move to the trash |
 | `u` | Undo the last file operation |
 | `cw` `a` | Rename, create (a trailing `/` makes a directory) |
+| `R` | Rename in the editor: the marked files, or all of them. `cw` does this too when several are marked |
 | `/` `n` `N` | Search |
 | `e` | Open in the editor |
 | `za` | Show hidden files |
@@ -69,6 +70,8 @@ Commands: `:cd DIR`, `:mkdir NAME`, `:sort name|ext|size|time` (with `!` reverse
 Dragging to the other pane copies; hold `Shift` when dropping to move. Dragging to other programs always offers a copy.
 
 The preview takes the place of the other pane, but `gc` and `gm` still go to that pane's directory. It reads UTF-8, UTF-16, Shift_JIS and EUC-JP text, and doesn't download files that are only online, as in OneDrive.
+
+`R` opens the names in your editor, one per line. Edit them and save the file: futae lists the changes and asks before it renames. Keep one line per file; swapping names is fine, and `u` brings all of them back. The editor is `editor` from the config, or `VISUAL` or `EDITOR`, or the default program for text files.
 
 Undoing a copy moves it to the trash. On macOS, files in the trash have to be put back with the Finder.
 
@@ -114,7 +117,7 @@ w = '{{ vars.work }}'
 s = '{% if is_windows() %}C:/Windows{% else %}/usr{% endif %}'
 ```
 
-Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `create` `edit` `context-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
+Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `context-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
 
 ## License
 

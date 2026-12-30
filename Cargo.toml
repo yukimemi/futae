@@ -1,6 +1,6 @@
 [package]
 name = "futae"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Keyboard-driven two-pane file manager with vim keys"
@@ -28,6 +28,7 @@ pollster = "1"
 regex = "1.13.2"
 renamore = "0.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
+tempfile = "3.27"
 teravars = { version = "0.14.0", features = ["merge"] }
 tokio = { version = "1", features = ["rt"] }
 toml = "1.2.3"
@@ -54,7 +55,6 @@ windows = { version = "0.62", features = [
 
 [dev-dependencies]
 gpui = { version = "0.3.0", git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37", features = ["test-support"] }
-tempfile = "3.27"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.34"

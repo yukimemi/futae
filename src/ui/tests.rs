@@ -204,6 +204,45 @@ fn bookmarks_are_set_listed_and_removed(cx: &mut TestAppContext) {
     assert_eq!(dir(&cx), f.root.path());
 }
 
+#[gpui::test]
+fn names_edited_in_the_editor_are_applied_after_asking(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (filer, mut cx) = open(&f, cx);
+    let save = |text: &str, cx: &mut VisualTestContext| {
+        let file = filer.read_with(cx, |filer, _| {
+            let edit = filer.name_edit.as_ref().unwrap();
+            edit.dir.path().join("rename.txt")
+        });
+        fs::write(&file, text).unwrap();
+        for _ in 0..4 {
+            cx.advance_clock(std::time::Duration::from_millis(400));
+            cx.run_until_parked();
+        }
+        file
+    };
+    let asked = |cx: &VisualTestContext| {
+        filer.read_with(cx, |filer, _| {
+            matches!(filer.prompt, Some(Prompt::Confirm(Confirm::Rename(_))))
+        })
+    };
+    cx.simulate_keystrokes("shift-r");
+    save("one line\n", &mut cx);
+    assert!(!asked(&cx), "refused");
+    save("b.txt\na.txt\n議事録.txt\n", &mut cx);
+    assert!(asked(&cx));
+    // Declined, then saved again with something else.
+    cx.simulate_keystrokes("n");
+    let file = save("b.txt\na.txt\n新.txt\n", &mut cx);
+    assert_eq!(names(&f.left), ["a.txt", "b.txt", "議事録.txt"]);
+    cx.simulate_keystrokes("y");
+    assert_eq!(names(&f.left), ["a.txt", "b.txt", "新.txt"]);
+    assert_eq!(fs::read_to_string(f.left.join("a.txt")).unwrap(), "b.txt");
+    assert!(!file.exists(), "the list is gone");
+    cx.simulate_keystrokes("u");
+    assert_eq!(names(&f.left), ["a.txt", "b.txt", "議事録.txt"]);
+    assert_eq!(fs::read_to_string(f.left.join("a.txt")).unwrap(), "a.txt");
+}
+
 fn preview(filer: &Entity<Filer>, cx: &VisualTestContext) -> Option<String> {
     filer.read_with(cx, |filer, _| filer.preview.as_ref()?.text())
 }
