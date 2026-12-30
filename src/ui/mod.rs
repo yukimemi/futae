@@ -50,12 +50,22 @@ struct Side {
     loading: Option<Task<()>>,
     /// The directory changed while it was being read.
     stale: bool,
+    /// A background refresh is due once the listing and visual selection are idle.
+    refresh_pending: bool,
 }
 
 /// What `p` pastes.
 struct Register {
     mode: Mode,
     paths: HashSet<PathBuf>,
+}
+
+/// What the Explorer menu is about.
+#[derive(Clone, Copy)]
+enum MenuOf {
+    Files,
+    /// The directory the pane shows.
+    Folder,
 }
 
 enum Prompt {
@@ -183,10 +193,11 @@ impl Filer {
         // have the focus.
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
-                this.reload(cx);
+                this.request_refresh(cx);
             }
         })
         .detach();
+        cx.observe_self(Self::flush_refreshes).detach();
         cx.observe_self(Self::sync_preview).detach();
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
@@ -225,6 +236,7 @@ impl Filer {
                 scroll: UniformListScrollHandle::new(),
                 loading: None,
                 stale: false,
+                refresh_pending: false,
             }),
             active: 0,
             only: false,
@@ -247,15 +259,13 @@ impl Filer {
             quitting: false,
             focus,
             #[cfg(windows)]
-            shell_menu: if cx.is_test() {
-                None
-            } else {
-                shell_menu::ShellMenu::start()
-            },
+            shell_menu: Self::start_shell_menu(cx),
         };
         if let Some(warning) = warning {
             this.log(Level::Error, warning, cx);
         }
+        #[cfg(windows)]
+        this.watch_shell_panes();
         this.reload(cx);
         this
     }
@@ -357,7 +367,36 @@ impl Filer {
         }
     }
 
+    fn request_refresh(&mut self, cx: &mut Context<Self>) {
+        for side in &mut self.sides {
+            side.refresh_pending = true;
+        }
+        self.flush_refreshes(cx);
+    }
+
+    fn flush_refreshes(&mut self, cx: &mut Context<Self>) {
+        for side in 0..self.sides.len() {
+            let this = &mut self.sides[side];
+            if this.refresh_pending && this.loading.is_none() && this.pane.visual_anchor.is_none() {
+                this.refresh_pending = false;
+                let dir = this.pane.dir.clone();
+                self.start_load(side, dir, None, true, cx);
+            }
+        }
+    }
+
     fn load(&mut self, side: usize, dir: PathBuf, focus: Option<String>, cx: &mut Context<Self>) {
+        self.start_load(side, dir, focus, false, cx);
+    }
+
+    fn start_load(
+        &mut self,
+        side: usize,
+        dir: PathBuf,
+        focus: Option<String>,
+        refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
         let options = self.options;
         let listing = cx.background_executor().spawn({
             let dir = dir.clone();
@@ -366,8 +405,10 @@ impl Filer {
         self.sides[side].stale = false;
         self.sides[side].loading = Some(cx.spawn(async move |this, cx| {
             let result = listing.await;
-            this.update(cx, |this, cx| this.loaded(side, dir, focus, result, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                this.loaded(side, dir, focus, result, refresh, cx)
+            })
+            .ok();
         }));
     }
 
@@ -377,15 +418,27 @@ impl Filer {
         dir: PathBuf,
         focus: Option<String>,
         result: io::Result<Vec<Entry>>,
+        refresh: bool,
         cx: &mut Context<Self>,
     ) {
         let this = &mut self.sides[side];
         this.loading = None;
         match result {
+            // Visual mode may have started while the listing was being read. Replacing it now
+            // would end the selection and change the set of files the next command acts on.
+            _ if refresh && this.pane.visual_anchor.is_some() => {
+                this.refresh_pending = true;
+            }
             Ok(entries) => {
-                let before = (this.pane.dir.clone(), this.pane.cursor);
+                let moved = dir != this.pane.dir;
+                let cursor = this.pane.cursor;
                 this.pane.set_listing(dir, entries, focus.as_deref());
-                if before != (this.pane.dir.clone(), this.pane.cursor) || focus.is_some() {
+                let reveal = moved || cursor != this.pane.cursor || focus.is_some();
+                #[cfg(windows)]
+                if moved {
+                    self.watch_shell_panes();
+                }
+                if reveal {
                     self.reveal_cursor(side);
                 }
             }
@@ -592,7 +645,8 @@ impl Filer {
                 self.open_prompt(TextPrompt::Create(dir), String::new(), 0, window, cx);
             }
             Action::Edit => self.edit(cx),
-            Action::ContextMenu => self.context_menu(false, false, window, cx),
+            Action::ContextMenu => self.context_menu(MenuOf::Files, false, false, window, cx),
+            Action::FolderMenu => self.context_menu(MenuOf::Folder, false, false, window, cx),
             Action::Search => {
                 let origin = pane.cursor;
                 self.open_prompt(
@@ -936,6 +990,7 @@ impl Filer {
 
     fn context_menu(
         &mut self,
+        of: MenuOf,
         at_mouse: bool,
         extended: bool,
         window: &mut Window,
@@ -946,21 +1001,34 @@ impl Filer {
             && let Some(hwnd) = shell_menu::hwnd(window)
         {
             let side = &self.sides[self.active];
-            let targets = if at_mouse {
-                side.pane.targets_at(side.pane.cursor)
-            } else {
-                side.pane.targets()
+            let target = match of {
+                MenuOf::Folder => Some(shell_menu::Target::Folder(side.pane.dir.clone())),
+                MenuOf::Files => {
+                    let targets = if at_mouse {
+                        side.pane.targets_at(side.pane.cursor)
+                    } else {
+                        side.pane.targets()
+                    };
+                    let paths: Vec<_> = targets
+                        .into_iter()
+                        .map(|entry| entry.path.clone())
+                        .collect();
+                    (!paths.is_empty()).then_some(shell_menu::Target::Items(paths))
+                }
             };
-            let paths: Vec<_> = targets
-                .into_iter()
-                .map(|entry| entry.path.clone())
-                .collect();
-            if !paths.is_empty() {
+            if let Some(target) = target {
                 let at = (!at_mouse).then(|| {
                     let state = side.scroll.0.borrow();
                     let bounds = state.base_handle.bounds();
-                    let row = render::row_height(&self.config) * (side.pane.cursor + 1) as f32;
-                    let y = bounds.top() + state.base_handle.offset().y + row;
+                    let y = match of {
+                        MenuOf::Folder => bounds.top(),
+                        MenuOf::Files => {
+                            let rows = (side.pane.cursor + 1) as f32;
+                            bounds.top()
+                                + state.base_handle.offset().y
+                                + render::row_height(&self.config) * rows
+                        }
+                    };
                     shell_menu::to_screen(
                         hwnd,
                         bounds.left() + gpui::px(24.),
@@ -969,7 +1037,7 @@ impl Filer {
                     )
                 });
                 menu.show(shell_menu::Request {
-                    paths,
+                    target,
                     at,
                     extended,
                     return_to: hwnd,
@@ -977,12 +1045,43 @@ impl Filer {
             }
             return;
         }
-        let _ = (at_mouse, extended, window);
+        let _ = (of, at_mouse, extended, window);
         self.log(
             Level::Info,
             "the context menu is only available on Windows",
             cx,
         );
+    }
+
+    #[cfg(windows)]
+    fn watch_shell_panes(&self) {
+        if let Some(menu) = &self.shell_menu {
+            menu.watch_panes(self.sides.each_ref().map(|side| side.pane.dir.as_path()));
+        }
+    }
+
+    #[cfg(windows)]
+    fn start_shell_menu(cx: &mut Context<Self>) -> Option<shell_menu::ShellMenu> {
+        if cx.is_test() {
+            return None;
+        }
+        let (menu, changes) = shell_menu::ShellMenu::start()?;
+        cx.spawn(async move |this, cx| {
+            while changes.recv().await.is_ok() {
+                // One command reports many changes.
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                if this
+                    .update(cx, |this, cx| this.request_refresh(cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Some(menu)
     }
 
     #[cfg(windows)]

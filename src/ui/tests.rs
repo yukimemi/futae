@@ -205,6 +205,35 @@ fn bookmarks_are_set_listed_and_removed(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn background_refresh_does_not_expand_a_visual_rename(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (filer, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("v j");
+    fs::write(f.left.join("0.txt"), "").unwrap();
+    fs::write(f.right.join("pasted.txt"), "").unwrap();
+    filer.update(&mut cx, |filer, cx| filer.request_refresh(cx));
+    cx.run_until_parked();
+
+    filer.read_with(&cx, |filer, _| {
+        assert_eq!(&*filer.sides[1].pane.entries[0].name, "pasted.txt");
+    });
+    cx.simulate_keystrokes("shift-r");
+    cx.run_until_parked();
+    filer.read_with(&cx, |filer, _| {
+        let file = filer
+            .name_edit
+            .as_ref()
+            .unwrap()
+            .dir
+            .path()
+            .join("rename.txt");
+        let text = fs::read_to_string(file).unwrap();
+        assert_eq!(text.lines().collect::<Vec<_>>(), ["a.txt", "b.txt"]);
+        assert_eq!(&*filer.sides[0].pane.entries[0].name, "0.txt");
+    });
+}
+
+#[gpui::test]
 fn names_edited_in_the_editor_are_applied_after_asking(cx: &mut TestAppContext) {
     let f = fixture();
     let (filer, mut cx) = open(&f, cx);

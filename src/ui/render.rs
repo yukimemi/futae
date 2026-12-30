@@ -6,7 +6,7 @@ use gpui::{
     relative, uniform_list,
 };
 
-use super::{Confirm, Filer, LOG_LINES, Level, Prompt, theme};
+use super::{Confirm, Filer, LOG_LINES, Level, MenuOf, Prompt, theme};
 use crate::core::{config::Config, human_size, keymap::Action, names::Rename, ops::Mode};
 
 /// A row being dragged. The files are looked up when the drag needs them.
@@ -166,8 +166,12 @@ impl Filer {
                     if this.prompt.is_some() {
                         return;
                     }
-                    this.select_row(side, ix, cx);
-                    this.context_menu(true, event.modifiers.shift, window, cx);
+                    // Shift is the folder's menu, which the pane opens.
+                    if !event.modifiers.shift {
+                        cx.stop_propagation();
+                        this.select_row(side, ix, cx);
+                        this.context_menu(MenuOf::Files, true, event.modifiers.control, window, cx);
+                    }
                 }),
             )
             .on_drag(RowDrag { side, ix }, {
@@ -208,6 +212,17 @@ impl Filer {
             .when(side == 1 && !self.only, |el| {
                 el.border_l_1().border_color(theme::surface())
             })
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |this, event: &MouseDownEvent, window, cx| {
+                    if this.prompt.is_some() {
+                        return;
+                    }
+                    this.active = side;
+                    cx.notify();
+                    this.context_menu(MenuOf::Folder, true, event.modifiers.control, window, cx);
+                }),
+            )
             .drag_over::<RowDrag>(move |style, drag, _, _| {
                 if drag.side == side {
                     style

@@ -13,7 +13,7 @@ The screen is two file lists and a log, in the tradition of あふｗ. The keys 
 - **Works in the background.** Copies and moves queue up with a progress bar while you keep browsing.
 - **Japanese search.** `/giji` finds `議事録.txt`, through Migemo.
 - **Drag and drop** between the panes and to and from other programs.
-- **The Explorer context menu**, by right click or `\` (Windows).
+- **The Explorer context menu** (Windows), by right click or `\`. For the directory itself (New, Paste, ...), right-click the empty space, `Shift`+right-click anywhere, or press `|`. Hold `Ctrl` for the extended menu.
 
 ## Install
 
@@ -117,7 +117,7 @@ w = '{{ vars.work }}'
 s = '{% if is_windows() %}C:/Windows{% else %}/usr{% endif %}'
 ```
 
-Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `context-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
+Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `context-menu` `folder-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
 
 ## License
 
