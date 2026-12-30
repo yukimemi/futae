@@ -31,7 +31,7 @@ teravars = { version = "0.14.0", features = ["merge"] }
 toml = "1.2.3"
 # Upstream is unmaintained and 5.4.2 is its last release. Only src/core/trash.rs uses it.
 trash = "=5.4.2"
-unicode-segmentation = "1.13.3"
+unicode-segmentation = "1.14.0"
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6.2"
