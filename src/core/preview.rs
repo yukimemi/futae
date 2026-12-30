@@ -95,7 +95,7 @@ fn read(path: &Path, options: ListOptions) -> io::Result<Preview> {
     File::open(path)?.take(TEXT_BYTES).read_to_end(&mut head)?;
     let mut broken = None;
     let image = if is_heif(&head) {
-        Some(read_heif(path))
+        Some(read_heif(path, metadata.len()))
     } else if image::guess_format(&head).is_ok_and(|format| format.reading_enabled()) {
         Some(read_image(path))
     } else {
@@ -156,12 +156,18 @@ fn is_heif(head: &[u8]) -> bool {
 }
 
 /// Like `read_image`, for HEIC and HEIF.
-fn read_heif(path: &Path) -> anyhow::Result<(Vec<u8>, u32, u32)> {
+fn read_heif(path: &Path, len: u64) -> anyhow::Result<(Vec<u8>, u32, u32)> {
+    let budget = Limits::default().max_alloc.unwrap_or(u64::MAX);
+    // heifer reads what the image needs, up to twice the file, and copies it once more before
+    // decoding, outside the memory cap.
+    if len > budget / 4 {
+        anyhow::bail!("too large to preview");
+    }
     let mut file = File::open(path)?;
     let info = heifer::read_info_reader(&file)?;
     file.rewind()?;
     let options = heifer::Options::new()
-        .with_max_memory_bytes(Limits::default().max_alloc.unwrap_or(0))
+        .with_max_memory_bytes(budget)
         .with_fallback_to_coded_color(true);
     // Turned as the container says. The Exif orientation repeats that and must not be applied.
     let image = heifer::decode_reader_preview_rgba8(
@@ -360,6 +366,23 @@ mod tests {
 
         let cut = preview("cut.heic", &heic[..300]);
         assert!(matches!(cut.body, Body::Message(message) if message != "binary file"));
+    }
+
+    #[test]
+    fn a_heic_too_large_to_buffer_is_not_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("huge.heic");
+        let file = File::create(&path).unwrap();
+        io::Write::write_all(&mut &file, include_bytes!("../testdata/rotated-p3.heic")).unwrap();
+        // Sparse where the file system allows it.
+        file.set_len(Limits::default().max_alloc.unwrap() / 4 + 1)
+            .unwrap();
+        let shown = load(&path, ListOptions::default());
+        assert!(
+            matches!(&shown.body, Body::Message(message) if message == "too large to preview"),
+            "{}",
+            shown.note
+        );
     }
 
     #[test]
