@@ -231,6 +231,10 @@ impl Run<'_> {
         let mut renames = renames.to_vec();
         renames.sort_by_key(|rename| std::cmp::Reverse(depth(rename)));
         for level in renames.chunk_by(|a, b| depth(a) == depth(b)) {
+            if self.cancel.load(Ordering::Relaxed) {
+                self.report.cancelled = true;
+                break;
+            }
             // Only at the last level no directory above is still renamed.
             let below = self.report.focus.take();
             self.rename_level(level);
@@ -298,15 +302,23 @@ impl Run<'_> {
             .push(format!("{}: {error}", from.display()));
     }
 
-    /// Latest step first. Steps that fail stay undoable.
+    /// Latest step first. Steps that fail stay undoable, and so does everything that was in a
+    /// directory that couldn't move back: its old path may now belong to something else.
     fn undo(mut self, undo: Undo) -> Report {
         self.report.total = undo.steps.len();
         let mut left = Vec::new();
+        let mut stuck: Vec<PathBuf> = Vec::new();
         for step in undo.steps.into_iter().rev() {
             if self.cancel.load(Ordering::Relaxed) {
                 self.report.cancelled = true;
             }
-            if self.report.cancelled {
+            let in_stuck = |path: &Path| stuck.iter().any(|dir| path.starts_with(dir));
+            let blocked = match &step {
+                Step::MoveBack { from, to } => in_stuck(from) || in_stuck(to),
+                Step::Trash(path) | Step::RemoveEmptyDir(path) => in_stuck(path),
+                Step::Restore(item) => in_stuck(&item.original),
+            };
+            if self.report.cancelled || blocked {
                 left.push(step);
                 continue;
             }
@@ -331,6 +343,9 @@ impl Run<'_> {
                         self.report
                             .errors
                             .push(format!("{}: {error}", path.display()));
+                    }
+                    if let Step::MoveBack { from, to } = &step {
+                        stuck.extend([from.clone(), to.clone()]);
                     }
                     left.push(step);
                 }
@@ -1011,6 +1026,41 @@ mod tests {
         );
         assert_eq!(fs::read_to_string(path("a/x")).unwrap(), "a");
         assert_eq!(fs::read_to_string(path("b/x")).unwrap(), "b");
+    }
+
+    #[test]
+    fn undo_leaves_what_was_in_a_directory_that_cant_move_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        fs::create_dir(path("a")).unwrap();
+        fs::write(path("a/x"), "mine").unwrap();
+        let renames = [("a", "b"), ("a/x", "a/y")];
+        let renames = renames.map(|(from, to)| (path(from), path(to))).to_vec();
+        let report = run(Job::RenameAll(renames));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        // Someone else makes a new `a` with a `y` in it.
+        fs::create_dir(path("a")).unwrap();
+        fs::write(path("a/y"), "theirs").unwrap();
+        let report = run(Job::Undo(report.undo.unwrap()));
+        assert_eq!((report.done, report.errors.len()), (0, 1));
+        assert_eq!(fs::read_to_string(path("a/y")).unwrap(), "theirs");
+        assert_eq!(fs::read_to_string(path("b/y")).unwrap(), "mine");
+        // Once the way is clear, the whole undo still works.
+        fs::remove_dir_all(path("a")).unwrap();
+        let report = run(Job::Undo(report.undo.unwrap()));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(fs::read_to_string(path("a/x")).unwrap(), "mine");
+    }
+
+    #[test]
+    fn a_cancelled_rename_all_changes_nothing() {
+        let f = fixture();
+        let before = names(&f.from);
+        let cancel = AtomicBool::new(true);
+        let report = Job::RenameAll(vec![(f.from.join("sub"), f.from.join("new"))])
+            .run(&cancel, &mut |_| {});
+        assert!(report.cancelled && report.undo.is_none());
+        assert_eq!(names(&f.from), before);
     }
 
     #[test]
