@@ -4,7 +4,7 @@
 //! message loop and shell extensions run arbitrary code, and neither may happen on gpui's thread.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     path::{Path, PathBuf},
     sync::mpsc,
 };
@@ -36,6 +36,7 @@ use windows::{
 
 const WM_SHOW_MENU: u32 = WM_APP + 1;
 const WM_SHELL_CHANGE: u32 = WM_APP + 2;
+const WM_WATCH_PANES: u32 = WM_APP + 3;
 const FIRST_ID: u32 = 1;
 const LAST_ID: u32 = 0x7FFF;
 const PASTE_ID: u32 = LAST_ID + 1;
@@ -80,19 +81,27 @@ impl ShellMenu {
     }
 
     pub fn show(&self, request: Request) {
-        let request = Box::into_raw(Box::new(request));
-        // SAFETY: on success the window procedure takes ownership of `request`; on failure the
-        // message was never queued, so it is reclaimed here.
+        self.post(WM_SHOW_MENU, request);
+    }
+
+    pub(super) fn watch_panes(&self, dirs: [&Path; 2]) {
+        self.post(WM_WATCH_PANES, dirs.map(Path::to_path_buf));
+    }
+
+    fn post<T>(&self, message: u32, payload: T) {
+        let payload = Box::into_raw(Box::new(payload));
+        // SAFETY: the message identifies the payload type. On success the window procedure takes
+        // ownership; on failure the message was never queued, so it is reclaimed here.
         unsafe {
             if PostMessageW(
                 Some(HWND(self.hwnd as _)),
-                WM_SHOW_MENU,
+                message,
                 WPARAM(0),
-                LPARAM(request as isize),
+                LPARAM(payload as isize),
             )
             .is_err()
             {
-                drop(Box::from_raw(request));
+                drop(Box::from_raw(payload));
             }
         }
     }
@@ -102,8 +111,7 @@ thread_local! {
     /// The menu being tracked. Its owner-drawn items and lazy submenus need our window messages.
     static ACTIVE: RefCell<Option<IContextMenu>> = const { RefCell::new(None) };
     static CHANGED: RefCell<Option<async_channel::Sender<()>>> = const { RefCell::new(None) };
-    /// The registration for changes in the directory of the last menu.
-    static WATCH: Cell<u32> = const { Cell::new(0) };
+    static WATCHES: RefCell<Vec<(PathBuf, u32)>> = const { RefCell::new(Vec::new()) };
 }
 
 unsafe fn run(sender: mpsc::Sender<isize>) -> windows::core::Result<()> {
@@ -167,6 +175,11 @@ unsafe extern "system" fn window_proc(
                     }
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
+                LRESULT(0)
+            }
+            WM_WATCH_PANES => {
+                let dirs = Box::from_raw(lparam.0 as *mut [PathBuf; 2]);
+                watch_panes(hwnd, *dirs);
                 LRESULT(0)
             }
             WM_SHELL_CHANGE => {
@@ -240,26 +253,49 @@ impl Drop for Menu {
     }
 }
 
-/// Listens for Explorer's changes in `dir` instead of the previous one. Unlike watching the
-/// directory, this holds no handle that would keep its parents from being renamed.
-unsafe fn watch(hwnd: HWND, dir: &Path) -> windows::core::Result<()> {
-    let id = parse(dir)?;
-    let entry = SHChangeNotifyEntry {
-        pidl: id.0,
-        fRecursive: false.into(),
-    };
-    unsafe {
-        let _ = SHChangeNotifyDeregister(WATCH.get());
-        WATCH.set(SHChangeNotifyRegister(
-            hwnd,
-            SHCNRF_ShellLevel | SHCNRF_NewDelivery,
-            SHCNE_ALLEVENTS.0 as i32,
-            WM_SHELL_CHANGE,
-            1,
-            &entry,
-        ));
+/// Keep each displayed directory subscribed independently: a Paste can outlive its menu.
+unsafe fn watch_panes(hwnd: HWND, dirs: [PathBuf; 2]) {
+    WATCHES.with_borrow_mut(|watches| {
+        watches.retain(|(dir, registration)| {
+            let keep = dirs.contains(dir);
+            if !keep {
+                let _ = unsafe { SHChangeNotifyDeregister(*registration) };
+            }
+            keep
+        });
+    });
+
+    for dir in dirs {
+        if WATCHES.with_borrow(|watches| watches.iter().any(|(path, _)| *path == dir)) {
+            continue;
+        }
+        // Shell subscriptions hold no directory handle that would keep its parents from being
+        // renamed. Register each PIDL separately as required by SHChangeNotifyRegister.
+        let id = match parse(&dir) {
+            Ok(id) => id,
+            Err(error) => {
+                eprintln!("shell menu watch: {error}");
+                continue;
+            }
+        };
+        let entry = SHChangeNotifyEntry {
+            pidl: id.0,
+            fRecursive: false.into(),
+        };
+        let registration = unsafe {
+            SHChangeNotifyRegister(
+                hwnd,
+                SHCNRF_ShellLevel | SHCNRF_NewDelivery,
+                SHCNE_ALLEVENTS.0 as i32,
+                WM_SHELL_CHANGE,
+                1,
+                &entry,
+            )
+        };
+        if registration != 0 {
+            WATCHES.with_borrow_mut(|watches| watches.push((dir, registration)));
+        }
     }
-    Ok(())
 }
 
 unsafe fn items_menu(paths: &[PathBuf]) -> windows::core::Result<IContextMenu> {
@@ -343,14 +379,6 @@ unsafe fn show(hwnd: HWND, request: &Request) -> windows::core::Result<()> {
                 folder.CreateViewObject(hwnd)?
             }
         };
-
-        let dir = match &request.target {
-            Target::Items(paths) => paths[0].parent(),
-            Target::Folder(path) => Some(path.as_path()),
-        };
-        if let Some(dir) = dir {
-            watch(hwnd, dir)?;
-        }
 
         let menu = Menu(CreatePopupMenu()?);
         let flags = if request.extended {

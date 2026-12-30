@@ -260,6 +260,8 @@ impl Filer {
         if let Some(warning) = warning {
             this.log(Level::Error, warning, cx);
         }
+        #[cfg(windows)]
+        this.watch_shell_panes();
         this.reload(cx);
         this
     }
@@ -387,9 +389,15 @@ impl Filer {
         this.loading = None;
         match result {
             Ok(entries) => {
-                let before = (this.pane.dir.clone(), this.pane.cursor);
+                let moved = dir != this.pane.dir;
+                let cursor = this.pane.cursor;
                 this.pane.set_listing(dir, entries, focus.as_deref());
-                if before != (this.pane.dir.clone(), this.pane.cursor) || focus.is_some() {
+                let reveal = moved || cursor != this.pane.cursor || focus.is_some();
+                #[cfg(windows)]
+                if moved {
+                    self.watch_shell_panes();
+                }
+                if reveal {
                     self.reveal_cursor(side);
                 }
             }
@@ -1002,6 +1010,13 @@ impl Filer {
             "the context menu is only available on Windows",
             cx,
         );
+    }
+
+    #[cfg(windows)]
+    fn watch_shell_panes(&self) {
+        if let Some(menu) = &self.shell_menu {
+            menu.watch_panes(self.sides.each_ref().map(|side| side.pane.dir.as_path()));
+        }
     }
 
     #[cfg(windows)]
