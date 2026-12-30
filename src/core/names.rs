@@ -25,7 +25,7 @@ pub fn text(paths: &[PathBuf]) -> Result<String, String> {
 }
 
 /// Two names the file system takes for the same are the same here.
-fn key(path: &Path) -> String {
+pub fn key(path: &Path) -> String {
     let path = path.to_string_lossy();
     if cfg!(any(windows, target_os = "macos")) {
         path.to_lowercase()

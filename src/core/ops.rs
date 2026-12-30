@@ -16,7 +16,7 @@ use serde::Deserialize;
 
 use super::{
     items,
-    names::{Rename, waits_for_another},
+    names::{Rename, key, waits_for_another},
     trash::{self, Trashed},
 };
 
@@ -304,6 +304,7 @@ impl Run<'_> {
 
     /// Latest step first. Steps that fail stay undoable, and so does everything that was in a
     /// directory that couldn't move back: its old path may now belong to something else.
+    /// Spelled as the file system compares names, since the paths come from the user.
     fn undo(mut self, undo: Undo) -> Report {
         self.report.total = undo.steps.len();
         let mut left = Vec::new();
@@ -312,7 +313,11 @@ impl Run<'_> {
             if self.cancel.load(Ordering::Relaxed) {
                 self.report.cancelled = true;
             }
-            let in_stuck = |path: &Path| stuck.iter().any(|dir| path.starts_with(dir));
+            let in_stuck = |path: &Path| {
+                stuck
+                    .iter()
+                    .any(|dir| Path::new(&key(path)).starts_with(dir))
+            };
             let blocked = match &step {
                 Step::MoveBack { from, to } => in_stuck(from) || in_stuck(to),
                 Step::Trash(path) | Step::RemoveEmptyDir(path) => in_stuck(path),
@@ -344,8 +349,9 @@ impl Run<'_> {
                             .errors
                             .push(format!("{}: {error}", path.display()));
                     }
-                    if let Step::MoveBack { from, to } = &step {
-                        stuck.extend([from.clone(), to.clone()]);
+                    // Its old path is where whatever was in it would go back to.
+                    if let Step::MoveBack { to, .. } = &step {
+                        stuck.push(PathBuf::from(key(to)));
                     }
                     left.push(step);
                 }
@@ -1034,7 +1040,14 @@ mod tests {
         let path = |name: &str| dir.path().join(name);
         fs::create_dir(path("a")).unwrap();
         fs::write(path("a/x"), "mine").unwrap();
-        let renames = [("a", "b"), ("a/x", "a/y")];
+        // Where names ignore case, `A` is the same directory.
+        let a = if cfg!(any(windows, target_os = "macos")) {
+            "A"
+        } else {
+            "a"
+        };
+        let (x, y) = (format!("{a}/x"), format!("{a}/y"));
+        let renames = [("a", "b"), (x.as_str(), y.as_str())];
         let renames = renames.map(|(from, to)| (path(from), path(to))).to_vec();
         let report = run(Job::RenameAll(renames));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
@@ -1141,6 +1154,19 @@ mod tests {
         let report = run(Job::Undo(report.undo.unwrap()));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(f.from.join("sub/x").exists());
+
+        // The replaced file comes back even when the one that replaced it is gone.
+        let report = transfer(
+            Mode::Move,
+            &[f.from.join("議事録.txt")],
+            &f.to,
+            Conflict::Replace,
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        fs::remove_file(&target).unwrap();
+        let report = run(Job::Undo(report.undo.unwrap()));
+        assert_eq!((report.done, report.errors.len()), (1, 1));
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
     }
 
     #[test]
