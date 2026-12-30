@@ -19,7 +19,7 @@ CONFIG = """
 auto_update = false
 font_family = "Noto Sans CJK JP"
 preview_font_family = "Noto Sans Mono CJK JP"
-font_size = 18
+font_size = 16
 """
 OPENBOX = """<?xml version="1.0"?>
 <openbox_config xmlns="http://openbox.org/3.4/rc">
