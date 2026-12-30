@@ -1286,6 +1286,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "dirs"
+version = "7.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d57d423b3c82e89b9a24ca3091fee61f456a26edbd28d26c65906f4bc1dcd8f"
+dependencies = [
+ "dirs-sys",
+]
+
+[[package]]
 name = "dirs-sys"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1770,7 +1779,7 @@ dependencies = [
  "anyhow",
  "async-channel",
  "clap",
- "dirs",
+ "dirs 7.0.0",
  "encoding_rs",
  "gpui",
  "gpui_platform",
@@ -5275,7 +5284,7 @@ version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "916e77970f414d3c91056003ddcc5ac0b7b817272eebac7427488f17f0a285a4"
 dependencies = [
- "dirs",
+ "dirs 6.0.0",
  "same-file",
  "serde",
  "tera",
@@ -6776,7 +6785,7 @@ dependencies = [
  "core-foundation",
  "core-graphics",
  "core-text",
- "dirs",
+ "dirs 6.0.0",
  "dwrote",
  "float-ord",
  "freetype-sys",
