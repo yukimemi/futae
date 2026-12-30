@@ -327,6 +327,45 @@ fn the_preview_follows_the_cursor_and_the_active_pane(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn images_next_to_the_cursor_are_read_ahead(cx: &mut TestAppContext) {
+    let f = fixture();
+    let png = |side: u32| {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::new(side, side)
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        png.into_inner()
+    };
+    for name in ["1.png", "2.png", "3.png", "4.png", "5.png"] {
+        fs::write(f.left.join(name), png(8)).unwrap();
+    }
+    let (filer, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("g g w");
+    cx.run_until_parked();
+    assert_eq!(preview(&filer, &cx).as_deref(), Some("(image 1.png)"));
+    // The clock stands still, so whatever still has to be read doesn't show.
+    cx.simulate_keystrokes("j");
+    assert_eq!(preview(&filer, &cx).as_deref(), Some("(image 2.png)"));
+    cx.simulate_keystrokes("k");
+    assert_eq!(preview(&filer, &cx).as_deref(), Some("(image 1.png)"));
+    cx.simulate_keystrokes("5 shift-g");
+    cx.run_until_parked();
+    assert_eq!(preview(&filer, &cx).as_deref(), Some("(image 1.png)"));
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(preview(&filer, &cx).as_deref(), Some("(image 5.png)"));
+
+    // What was kept of a file that has changed since is not shown.
+    fs::write(f.left.join("1.png"), "text now").unwrap();
+    cx.simulate_keystrokes("ctrl-l");
+    cx.run_until_parked();
+    cx.simulate_keystrokes("g g");
+    cx.advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(preview(&filer, &cx).as_deref(), Some("text now"));
+}
+
+#[gpui::test]
 fn the_preview_empties_with_the_directory(cx: &mut TestAppContext) {
     let f = fixture();
     let (filer, mut cx) = open(&f, cx);

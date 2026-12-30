@@ -1,21 +1,25 @@
 //! The preview that takes the place of the other pane.
 
-use std::{rc::Rc, sync::Arc, time::Duration};
+use std::{collections::VecDeque, sync::Arc, time::Duration};
 
 use gpui::{
     AnyElement, Context, Image, ImageFormat, ListAlignment, ListState, ObjectFit, Pixels,
-    SharedString, Task, TextOverflow, div, img, list, prelude::*, px,
+    RenderImage, SharedString, SvgRenderer, Task, TextOverflow, div, img, list, prelude::*, px,
 };
 
 use super::{Filer, render::row_height, theme};
 use crate::core::{
-    pane::Entry,
+    pane::{Entry, ListOptions},
     preview::{self, Body},
 };
 
 /// Holding `j` would otherwise read every file on the way.
 const DELAY: Duration = Duration::from_millis(80);
 const SCROLL_ROWS: f32 = 3.;
+/// Decoded images take up to 16 MB each.
+const KEPT_BYTES: usize = 128 * 1024 * 1024;
+/// How far from the cursor to look for the images to read ahead.
+const AHEAD_ROWS: usize = 16;
 const MONOSPACE: &str = if cfg!(windows) {
     "Consolas"
 } else if cfg!(target_os = "macos") {
@@ -24,9 +28,10 @@ const MONOSPACE: &str = if cfg!(windows) {
     "monospace"
 };
 
+#[derive(Clone)]
 enum Content {
-    Lines(Rc<[SharedString]>),
-    Image(Arc<Image>),
+    Lines(Arc<[SharedString]>),
+    Image(Arc<RenderImage>),
     Message(SharedString),
 }
 
@@ -36,14 +41,54 @@ struct Shown {
     content: Content,
 }
 
+impl Shown {
+    /// Reads the file and decodes images, so that drawing has nothing left to do.
+    fn read(entry: Entry, options: ListOptions, svg_renderer: SvgRenderer) -> Self {
+        let loaded = preview::load(&entry.path, options);
+        let image =
+            |format, bytes| match Image::from_bytes(format, bytes).to_image_data(svg_renderer) {
+                Ok(image) => Content::Image(image),
+                Err(_) => Content::Message("can't show this image".into()),
+            };
+        // The new names don't exist in the gpui release the crates.io build uses.
+        #[allow(deprecated)]
+        let content = match loaded.body {
+            Body::Lines(lines) => Content::Lines(lines.into_iter().map(Into::into).collect()),
+            Body::Tiff(bytes) => image(ImageFormat::Tiff, bytes),
+            Body::Svg(bytes) => image(ImageFormat::Svg, bytes),
+            Body::Message(message) => Content::Message(message.into()),
+        };
+        Self {
+            entry,
+            note: loaded.note,
+            content,
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        match &self.content {
+            Content::Image(image) => image.as_bytes(0).map_or(0, <[u8]>::len),
+            // Rare here, as only images are kept. Not worth adding up.
+            Content::Lines(_) | Content::Message(_) => 256 * 1024,
+        }
+    }
+}
+
 pub struct Preview {
     /// The entry that is shown or being read.
     target: Option<Entry>,
     /// Stays until the next one is read, so moving the cursor doesn't flicker.
-    shown: Option<Shown>,
+    shown: Option<Arc<Shown>>,
     scroll: ListState,
     /// Replacing it drops a read that is no longer wanted.
     loading: Option<Task<()>>,
+    /// Images seen or read ahead, the latest last.
+    kept: VecDeque<Arc<Shown>>,
+    /// The one image being read ahead. It is finished even if the cursor moves on.
+    ahead: Option<(Entry, Task<()>)>,
+    /// Where the cursor was, and whether it moved up to get there.
+    cursor: usize,
+    upwards: bool,
 }
 
 impl Preview {
@@ -53,26 +98,46 @@ impl Preview {
             shown: None,
             scroll: ListState::new(0, ListAlignment::Top, px(200.)),
             loading: None,
+            kept: VecDeque::new(),
+            ahead: None,
+            cursor: 0,
+            upwards: false,
         }
     }
 
-    /// gpui keeps decoded images until told otherwise.
+    /// Frees the texture of the image shown; gpui keeps it until told otherwise.
     fn clear(&mut self, cx: &mut Context<Filer>) {
-        if let Some(Shown {
-            content: Content::Image(image),
-            ..
-        }) = self.shown.take()
+        if let Some(shown) = self.shown.take()
+            && let Content::Image(image) = &shown.content
         {
-            image.remove_asset(cx);
+            cx.drop_image(image.clone(), None);
+        }
+    }
+
+    fn find(&self, entry: &Entry) -> Option<usize> {
+        self.kept
+            .iter()
+            .position(|kept| is_unchanged(&kept.entry, entry))
+    }
+
+    fn keep(&mut self, shown: Arc<Shown>) {
+        self.kept.retain(|kept| kept.entry.path != shown.entry.path);
+        self.kept.push_back(shown);
+        let mut bytes: usize = self.kept.iter().map(|kept| kept.bytes()).sum();
+        while bytes > KEPT_BYTES
+            && let Some(oldest) = self.kept.pop_front()
+        {
+            bytes -= oldest.bytes();
         }
     }
 
     #[cfg(test)]
     pub fn text(&self) -> Option<String> {
-        match &self.shown.as_ref()?.content {
+        let shown = self.shown.as_ref()?;
+        match &shown.content {
             Content::Lines(lines) => Some(lines.join("\n")),
             Content::Message(message) => Some(message.to_string()),
-            Content::Image(_) => Some("(image)".into()),
+            Content::Image(_) => Some(format!("(image {})", shown.entry.name)),
         }
     }
 }
@@ -109,57 +174,70 @@ impl Filer {
         let Some(preview) = &mut self.preview else {
             return;
         };
-        let current = self.sides[self.active].pane.current();
+        let pane = &self.sides[self.active].pane;
+        let current = pane.current();
         match (current, &preview.target) {
             (None, None) => return,
             (Some(current), Some(target)) if is_unchanged(current, target) => return,
             _ => {}
         }
+        preview.upwards = pane.cursor < preview.cursor;
+        preview.cursor = pane.cursor;
         preview.target = current.cloned();
+        preview.loading = None;
         let Some(entry) = preview.target.clone() else {
-            preview.loading = None;
             preview.clear(cx);
             cx.notify();
             return;
         };
+        if let Some(ix) = preview.find(&entry)
+            // Why a file can't be shown may have changed without the file changing.
+            && matches!(preview.kept[ix].content, Content::Image(_))
+        {
+            let shown = preview.kept[ix].clone();
+            self.show_preview(shown, cx);
+            return;
+        }
+        if let Some((ahead, _)) = &preview.ahead
+            && is_unchanged(ahead, &entry)
+        {
+            return;
+        }
         let delay = preview.shown.is_some().then_some(DELAY);
-        let options = self.options;
-        preview.loading = Some(cx.spawn(async move |this, cx| {
+        let read = self.read_preview(entry, cx);
+        let task = cx.spawn(async move |this, cx| {
             if let Some(delay) = delay {
                 cx.background_executor().timer(delay).await;
             }
-            let (entry, loaded) = cx
-                .background_executor()
-                .spawn(async move {
-                    let loaded = preview::load(&entry.path, options);
-                    (entry, loaded)
-                })
-                .await;
-            this.update(cx, |this, cx| this.previewed(entry, loaded, cx))
+            let shown = cx.background_executor().spawn(async move { read() }).await;
+            this.update(cx, |this, cx| this.show_preview(Arc::new(shown), cx))
                 .ok();
-        }));
+        });
+        if let Some(preview) = &mut self.preview {
+            preview.loading = Some(task);
+        }
     }
 
-    fn previewed(&mut self, entry: Entry, loaded: preview::Preview, cx: &mut Context<Self>) {
+    fn read_preview(
+        &self,
+        entry: Entry,
+        cx: &Context<Self>,
+    ) -> impl FnOnce() -> Shown + Send + 'static {
+        let (options, svg_renderer) = (self.options, cx.svg_renderer());
+        move || Shown::read(entry, options, svg_renderer)
+    }
+
+    fn show_preview(&mut self, shown: Arc<Shown>, cx: &mut Context<Self>) {
         let Some(preview) = &mut self.preview else {
             return;
         };
         let same_file = preview
             .shown
             .as_ref()
-            .is_some_and(|shown| shown.entry.path == entry.path);
+            .is_some_and(|before| before.entry.path == shown.entry.path);
         let position = preview.scroll.logical_scroll_top();
         preview.clear(cx);
-        let image = |format, bytes| Content::Image(Arc::new(Image::from_bytes(format, bytes)));
-        // The new names don't exist in the gpui release the crates.io build uses.
-        #[allow(deprecated)]
-        let content = match loaded.body {
-            Body::Lines(lines) => Content::Lines(lines.into_iter().map(Into::into).collect()),
-            Body::Png(bytes) => image(ImageFormat::Png, bytes),
-            Body::Svg(bytes) => image(ImageFormat::Svg, bytes),
-            Body::Message(message) => Content::Message(message.into()),
-        };
-        let rows = match &content {
+        let rows = match &shown.content {
             Content::Lines(lines) => lines.len(),
             _ => 0,
         };
@@ -168,12 +246,80 @@ impl Filer {
         if same_file {
             preview.scroll.scroll_to(position);
         }
-        preview.shown = Some(Shown {
-            entry,
-            note: loaded.note,
-            content,
-        });
+        if let Content::Image(_) = shown.content {
+            preview.keep(shown.clone());
+        }
+        preview.shown = Some(shown);
         cx.notify();
+        self.read_ahead(cx);
+    }
+
+    /// Reads the images next to the cursor, one at a time and only while it rests.
+    fn read_ahead(&mut self, cx: &mut Context<Self>) {
+        let Some(preview) = &self.preview else {
+            return;
+        };
+        let rests = match (&preview.shown, &preview.target) {
+            (Some(shown), Some(target)) => is_unchanged(&shown.entry, target),
+            _ => false,
+        };
+        if preview.ahead.is_some() || !rests {
+            return;
+        }
+        let pane = &self.sides[self.active].pane;
+        let (before, after) = pane.entries.split_at(pane.cursor.min(pane.entries.len()));
+        let is_image = |entry: &&Entry| !entry.is_dir && preview::is_image_name(&entry.path);
+        let before = before.iter().rev().take(AHEAD_ROWS).filter(is_image);
+        let after = after.iter().skip(1).take(AHEAD_ROWS).filter(is_image);
+        // Two where the cursor is going, one where it came from.
+        let (up, down) = if preview.upwards { (2, 1) } else { (1, 2) };
+        let (before, after) = (before.take(up), after.take(down));
+        let wanted: Vec<_> = if preview.upwards {
+            before.chain(after).collect()
+        } else {
+            after.chain(before).collect()
+        };
+        let Some(entry) = wanted
+            .into_iter()
+            .find(|entry| preview.find(entry).is_none())
+            .cloned()
+        else {
+            return;
+        };
+        let read = self.read_preview(entry.clone(), cx);
+        let task = cx.spawn(async move |this, cx| {
+            let shown = cx.background_executor().spawn(async move { read() }).await;
+            this.update(cx, |this, cx| this.read_one_ahead(Arc::new(shown), cx))
+                .ok();
+        });
+        if let Some(preview) = &mut self.preview {
+            preview.ahead = Some((entry, task));
+        }
+    }
+
+    fn read_one_ahead(&mut self, shown: Arc<Shown>, cx: &mut Context<Self>) {
+        let Some(preview) = &mut self.preview else {
+            return;
+        };
+        if let Some((_, task)) = preview.ahead.take() {
+            // This runs within it.
+            task.detach();
+        }
+        preview.keep(shown.clone());
+        let awaited = preview.loading.is_none()
+            && preview
+                .target
+                .as_ref()
+                .is_some_and(|target| is_unchanged(target, &shown.entry))
+            && preview
+                .shown
+                .as_ref()
+                .is_none_or(|now| !is_unchanged(&now.entry, &shown.entry));
+        if awaited {
+            self.show_preview(shown, cx);
+        } else {
+            self.read_ahead(cx);
+        }
     }
 
     pub(super) fn render_preview(&self, preview: &Preview, side: usize) -> AnyElement {
@@ -209,8 +355,7 @@ impl Filer {
                 .child(
                     img(image.clone())
                         .size_full()
-                        .object_fit(ObjectFit::ScaleDown)
-                        .with_fallback(move || message("can't show this image".into())),
+                        .object_fit(ObjectFit::ScaleDown),
                 )
                 .into_any_element(),
         });
@@ -252,7 +397,7 @@ impl Filer {
 
     fn render_lines(
         &self,
-        lines: Rc<[SharedString]>,
+        lines: Arc<[SharedString]>,
         preview: &Preview,
         line: Pixels,
     ) -> AnyElement {

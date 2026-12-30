@@ -7,10 +7,8 @@ use std::{
 };
 
 use encoding_rs::{EUC_JP, Encoding, SHIFT_JIS, WINDOWS_1252};
-use image::{
-    DynamicImage, ImageDecoder, ImageReader,
-    codecs::png::{CompressionType, FilterType, PngEncoder},
-};
+use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
 
 use super::{
     human_size, items,
@@ -32,9 +30,18 @@ pub struct Preview {
 
 pub enum Body {
     Lines(Vec<String>),
-    Png(Vec<u8>),
+    /// Uncompressed: it is only on its way to the screen.
+    Tiff(Vec<u8>),
     Svg(Vec<u8>),
     Message(String),
+}
+
+/// Whether it is worth reading ahead, going by the name only.
+pub fn is_image_name(path: &Path) -> bool {
+    ImageFormat::from_path(path).is_ok_and(|format| format.reading_enabled())
+        || path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
 }
 
 pub fn load(path: &Path, options: ListOptions) -> Preview {
@@ -84,10 +91,10 @@ fn read(path: &Path, options: ListOptions) -> io::Result<Preview> {
     let mut broken = None;
     if image::guess_format(&head).is_ok_and(|format| format.reading_enabled()) {
         match read_image(path) {
-            Ok((png, width, height)) => {
+            Ok((tiff, width, height)) => {
                 return Ok(Preview {
                     note: format!("{width} × {height}  {size}"),
-                    body: Body::Png(png),
+                    body: Body::Tiff(tiff),
                 });
             }
             // Text can start like an image: two letters are enough for BMP.
@@ -126,7 +133,7 @@ fn is_online_only(_: &fs::Metadata) -> bool {
     false
 }
 
-/// The image upright and no larger than needed, as PNG, and its real dimensions.
+/// The image upright and no larger than needed, as TIFF, and its real dimensions.
 fn read_image(path: &Path) -> image::ImageResult<(Vec<u8>, u32, u32)> {
     let mut decoder = ImageReader::open(path)?
         .with_guessed_format()?
@@ -136,16 +143,29 @@ fn read_image(path: &Path) -> image::ImageResult<(Vec<u8>, u32, u32)> {
     image.apply_orientation(orientation);
     let (width, height) = (image.width(), image.height());
     if width.max(height) > IMAGE_SIDE {
-        image = image.thumbnail(IMAGE_SIDE, IMAGE_SIDE);
+        image = shrink(image);
     }
-    let mut png = Vec::new();
-    let encoder = PngEncoder::new_with_quality(
-        Cursor::new(&mut png),
-        CompressionType::Fast,
-        FilterType::Adaptive,
-    );
-    DynamicImage::from(image.into_rgba8()).write_with_encoder(encoder)?;
-    Ok((png, width, height))
+    let mut tiff = Vec::new();
+    image
+        .into_rgba8()
+        .write_to(&mut Cursor::new(&mut tiff), ImageFormat::Tiff)?;
+    Ok((tiff, width, height))
+}
+
+/// To `IMAGE_SIDE` on the longer side. `image` has this too, but takes many times as long.
+fn shrink(image: DynamicImage) -> DynamicImage {
+    let scale = f64::from(IMAGE_SIDE) / f64::from(image.width().max(image.height()));
+    let side = |side: u32| ((f64::from(side) * scale).round() as u32).max(1);
+    let mut small = DynamicImage::new_rgba8(side(image.width()), side(image.height()));
+    let options = ResizeOptions::new().resize_alg(ResizeAlg::Convolution(FilterType::Bilinear));
+    Resizer::new()
+        .resize(
+            &DynamicImage::from(image.into_rgba8()),
+            &mut small,
+            &options,
+        )
+        .expect("both are RGBA");
+    small
 }
 
 /// `None` for binary data. `truncated` data may end within a character.
@@ -283,12 +303,12 @@ mod tests {
     fn large_images_shrink_but_report_their_size() {
         let mut png = Vec::new();
         DynamicImage::new_rgb8(3000, 1000)
-            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
             .unwrap();
         // The content decides, not the name.
         let preview = preview("photo.txt", &png);
         assert!(preview.note.starts_with("3000 × 1000"), "{}", preview.note);
-        let Body::Png(shown) = preview.body else {
+        let Body::Tiff(shown) = preview.body else {
             panic!()
         };
         assert_eq!(image::load_from_memory(&shown).unwrap().width(), IMAGE_SIDE);
