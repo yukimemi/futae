@@ -156,6 +156,12 @@ impl Keymap {
             + &self.pending.concat()
     }
 
+    /// Forgets the unfinished sequence, for when something other than a key changes the mode.
+    pub fn cancel(&mut self) {
+        self.pending.clear();
+        self.count = None;
+    }
+
     pub fn feed(&mut self, key: String, visual: bool) -> Option<(Bound, Option<usize>)> {
         if self.pending.is_empty() {
             if let Ok(digit) = key.parse::<usize>()

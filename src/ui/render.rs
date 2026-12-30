@@ -355,6 +355,7 @@ impl Filer {
         let room = LOG_LINES - usize::from(running.is_some());
         let skip = self.log.lines.len().saturating_sub(room);
         div()
+            .debug_selector(|| "log-strip".into())
             .flex_none()
             .h(line * LOG_LINES as f32 + px(9.))
             .px_3()
@@ -368,6 +369,7 @@ impl Filer {
                 cx.listener(|this, _, _, cx| {
                     if this.prompt.is_none() && !this.help {
                         this.log.toggle();
+                        this.keymap.cancel();
                         cx.notify();
                     }
                 }),

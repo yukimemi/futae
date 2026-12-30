@@ -14,6 +14,12 @@ use tempfile::TempDir;
 
 const OUTPUT: &str = "output";
 const DONE: &str = "done";
+/// Held open by the script on Windows, by it and by whatever it starts.
+#[cfg(windows)]
+const ALIVE: &str = "alive";
+/// The script's process ID on Unix.
+#[cfg(unix)]
+const PID: &str = "pid";
 
 pub struct Pick {
     files: TempDir,
@@ -48,6 +54,14 @@ impl Pick {
 
     pub fn is_done(&self) -> bool {
         self.files.path().join(DONE).exists()
+    }
+
+    /// Whether the script started and then stopped without saying it was done, as when its
+    /// terminal was closed. That is the only sign of it from a terminal that hands the script
+    /// to a window that is already open and returns at once.
+    pub fn is_abandoned(&self) -> bool {
+        // In this order: the script says it is done before it stops.
+        has_stopped(self.files.path()) && !self.is_done()
     }
 
     /// What was chosen, or `None` if nothing was. Says so if the command couldn't run.
@@ -93,6 +107,35 @@ fn path_in(line: &str, dir: &Path) -> Option<PathBuf> {
         .map(|path| std::path::absolute(&path).unwrap_or(path))
 }
 
+/// Whether the script started and isn't running any more.
+#[cfg(windows)]
+fn has_stopped(files: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    // Nobody else may have it open, and it doesn't exist before the script starts.
+    fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(files.join(ALIVE))
+        .is_ok()
+}
+
+/// Whether the script started and isn't running any more.
+#[cfg(unix)]
+fn has_stopped(files: &Path) -> bool {
+    let pid = fs::read_to_string(files.join(PID)).unwrap_or_default();
+    let Some(pid) = pid
+        .trim()
+        .parse::<libc::pid_t>()
+        .ok()
+        .filter(|&pid| pid > 0)
+    else {
+        return false;
+    };
+    // SAFETY: signal 0 is not sent; it only asks whether the process exists.
+    let result = unsafe { libc::kill(pid, 0) };
+    result == -1 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
+}
+
 #[cfg(windows)]
 fn write_scripts(command: &str, dir: &Path, files: &Path) -> io::Result<PathBuf> {
     // A script of its own, so that the redirections apply to all of the command. `chcp` makes
@@ -101,10 +144,15 @@ fn write_scripts(command: &str, dir: &Path, files: &Path) -> io::Result<PathBuf>
         files.join("command.cmd"),
         format!("@{command}\r\n@exit /b %errorlevel%\r\n"),
     )?;
+    // Holds the file open until the work, and everything it started, has stopped.
     let script = files.join("pick.cmd");
-    let dir = dir.to_string_lossy().replace('%', "%%");
     fs::write(
         &script,
+        format!("@call \"%~dp0work.cmd\" 9>\"%~dp0{ALIVE}\"\r\n"),
+    )?;
+    let dir = dir.to_string_lossy().replace('%', "%%");
+    fs::write(
+        files.join("work.cmd"),
         format!(
             "@echo off\r\n\
              setlocal enableextensions disabledelayedexpansion\r\n\
@@ -132,7 +180,7 @@ fn write_scripts(command: &str, dir: &Path, files: &Path) -> io::Result<PathBuf>
     fs::write(
         &script,
         format!(
-            "#!/bin/sh\nfiles={}\nif cd {}; then\n(\n{command}\n) >\"$files/output\"\n\
+            "#!/bin/sh\nfiles={}\necho $$ >\"$files/{PID}\"\nif cd {}; then\n(\n{command}\n) >\"$files/output\"\n\
              echo $? >\"$files/status\"\nelse\necho bad-directory >\"$files/status\"\nfi\nmv \"$files/status\" \"$files/done\"\n",
             quoted(files),
             quoted(dir)
@@ -275,6 +323,63 @@ mod tests {
             run("no-such-command-here", &dir, terminal_dir),
             Err("command not found".into())
         );
+    }
+
+    #[test]
+    fn a_script_that_stops_before_it_is_done_is_abandoned() {
+        use std::{
+            process::Stdio,
+            thread::sleep,
+            time::{Duration, Instant},
+        };
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path();
+        // Waits for a line that never comes, in the script's own process.
+        #[cfg(windows)]
+        let command = "set /p line=";
+        #[cfg(unix)]
+        let command = "read line";
+        let files = tempfile::tempdir().unwrap();
+        let script = write_scripts(command, dir, files.path()).unwrap();
+        let pick = Pick {
+            files,
+            ends_with_process: false,
+        };
+        #[cfg(windows)]
+        let mut run = {
+            use std::os::windows::process::CommandExt;
+            let mut run = Command::new("cmd");
+            run.args(["/d", "/c"]).creation_flags(0x0800_0000);
+            run
+        };
+        #[cfg(unix)]
+        let mut run = Command::new("sh");
+        assert!(!pick.is_abandoned(), "not started yet");
+        let mut script = run
+            .arg(script)
+            .current_dir(dir)
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let started = Instant::now();
+        #[cfg(windows)]
+        let marker = pick.files.path().join(ALIVE);
+        #[cfg(unix)]
+        let marker = pick.files.path().join(PID);
+        while !marker.exists() {
+            assert!(started.elapsed() < Duration::from_secs(10), "never started");
+            sleep(Duration::from_millis(10));
+        }
+        sleep(Duration::from_millis(200));
+        assert!(!pick.is_abandoned(), "still running");
+        script.kill().unwrap();
+        script.wait().unwrap();
+        let stopped = Instant::now();
+        while !pick.is_abandoned() {
+            assert!(stopped.elapsed() < Duration::from_secs(10), "never noticed");
+            sleep(Duration::from_millis(10));
+        }
+        assert!(!pick.is_done());
     }
 
     #[test]

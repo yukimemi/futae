@@ -37,6 +37,9 @@ toml = "1.2.3"
 trash = "=5.4.2"
 unicode-segmentation = "1.14.0"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.192"
+
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6.2"
 windows = { version = "0.101.0", features = [

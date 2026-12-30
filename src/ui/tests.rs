@@ -395,6 +395,25 @@ fn read_ahead_reaches_later_images_under_cache_pressure(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn closing_the_log_with_the_mouse_drops_an_unfinished_key(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (filer, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("g l g");
+    let strip = cx.debug_bounds("log-strip").unwrap().center();
+    cx.simulate_click(strip, Modifiers::none());
+    assert!(cx.debug_bounds("log-view").is_none());
+    cx.simulate_keystrokes("m");
+    assert!(
+        filer.read_with(&cx, |filer, _| matches!(
+            filer.prompt,
+            Some(Prompt::Bookmark { set: true })
+        )),
+        "`m` starts a bookmark, not the rest of `gm`"
+    );
+    assert_eq!(names(&f.right), Vec::<String>::new());
+}
+
+#[gpui::test]
 fn the_log_view_keeps_earlier_messages(cx: &mut TestAppContext) {
     let f = fixture();
     let (filer, mut cx) = open(&f, cx);

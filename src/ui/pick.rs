@@ -27,10 +27,14 @@ impl Filer {
             return;
         };
         let command = command.to_string();
-        // Replacing the task gives up on a picker whose terminal was closed.
+        // Replacing the task gives up on the picker before.
         self.picking = Some(cx.spawn_in(window, async move |this, cx| {
             let mut launcher = Some(exited);
             while !pick.is_done() {
+                // Its terminal was closed.
+                if pick.is_abandoned() {
+                    return;
+                }
                 // A terminal that fails never runs the script, so nothing would say it's done.
                 // One that succeeds may return before the script does.
                 if let Some(status) = launcher.as_ref().and_then(|exited| exited.try_recv().ok()) {
