@@ -3,34 +3,51 @@
 //! It runs on its own STA thread with its own owner window. `TrackPopupMenuEx` spins a modal
 //! message loop and shell extensions run arbitrary code, and neither may happen on gpui's thread.
 
-use std::{cell::RefCell, path::PathBuf, sync::mpsc};
+use std::{
+    cell::{Cell, RefCell},
+    path::{Path, PathBuf},
+    sync::mpsc,
+};
 
 use windows::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
+        Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM},
         System::{
             Com::{CoTaskMemFree, IBindCtx},
+            DataExchange::IsClipboardFormatAvailable,
             LibraryLoader::GetModuleHandleW,
-            Ole::OleInitialize,
+            Ole::{CF_HDROP, OleInitialize},
         },
         UI::{
             Shell::{
                 BHID_SFUIObject, CMF_EXTENDEDVERBS, CMF_NORMAL, CMIC_MASK_PTINVOKE,
-                CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, Common::ITEMIDLIST, IContextMenu,
-                IContextMenu2, IContextMenu3, SHCreateShellItemArrayFromIDLists,
+                CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX, Common::ITEMIDLIST, GCS_VERBW,
+                IContextMenu, IContextMenu2, IContextMenu3, IShellFolder, SEE_MASK_UNICODE,
+                SHBindToObject, SHCNE_ALLEVENTS, SHCNRF_NewDelivery, SHCNRF_ShellLevel,
+                SHChangeNotification_Lock, SHChangeNotification_Unlock, SHChangeNotifyDeregister,
+                SHChangeNotifyEntry, SHChangeNotifyRegister, SHCreateShellItemArrayFromIDLists,
                 SHParseDisplayName,
             },
             WindowsAndMessaging::*,
         },
     },
-    core::{HSTRING, Interface, PCSTR, PCWSTR, w},
+    core::{HSTRING, Interface, PCSTR, PCWSTR, PSTR, s, w},
 };
 
 const WM_SHOW_MENU: u32 = WM_APP + 1;
+const WM_SHELL_CHANGE: u32 = WM_APP + 2;
 const FIRST_ID: u32 = 1;
+const LAST_ID: u32 = 0x7FFF;
+const PASTE_ID: u32 = LAST_ID + 1;
+
+pub enum Target {
+    Items(Vec<PathBuf>),
+    /// The directory itself, as on the empty space of an Explorer window: New, Paste and so on.
+    Folder(PathBuf),
+}
 
 pub struct Request {
-    pub paths: Vec<PathBuf>,
+    pub target: Target,
     /// Screen position in physical pixels, or `None` for the mouse pointer.
     pub at: Option<(i32, i32)>,
     pub extended: bool,
@@ -43,18 +60,23 @@ pub struct ShellMenu {
 }
 
 impl ShellMenu {
-    pub fn start() -> Option<Self> {
+    /// The receiver hears about it when Explorer changes the directory a menu was opened in,
+    /// since commands such as Paste go on after the menu has closed.
+    pub fn start() -> Option<(Self, async_channel::Receiver<()>)> {
         let (sender, receiver) = mpsc::channel();
+        let (changed, changes) = async_channel::bounded(1);
         std::thread::Builder::new()
             .name("shell-menu".into())
             .spawn(move || {
+                CHANGED.set(Some(changed));
                 // SAFETY: the window is created and pumped on this thread only.
                 if let Err(error) = unsafe { run(sender) } {
                     eprintln!("shell menu thread: {error}");
                 }
             })
             .ok()?;
-        receiver.recv().ok().map(|hwnd| Self { hwnd })
+        let hwnd = receiver.recv().ok()?;
+        Some((Self { hwnd }, changes))
     }
 
     pub fn show(&self, request: Request) {
@@ -79,6 +101,9 @@ impl ShellMenu {
 thread_local! {
     /// The menu being tracked. Its owner-drawn items and lazy submenus need our window messages.
     static ACTIVE: RefCell<Option<IContextMenu>> = const { RefCell::new(None) };
+    static CHANGED: RefCell<Option<async_channel::Sender<()>>> = const { RefCell::new(None) };
+    /// The registration for changes in the directory of the last menu.
+    static WATCH: Cell<u32> = const { Cell::new(0) };
 }
 
 unsafe fn run(sender: mpsc::Sender<isize>) -> windows::core::Result<()> {
@@ -144,6 +169,19 @@ unsafe extern "system" fn window_proc(
                 }
                 LRESULT(0)
             }
+            WM_SHELL_CHANGE => {
+                // What changed doesn't matter, but the notification has to be freed.
+                let lock =
+                    SHChangeNotification_Lock(HANDLE(wparam.0 as _), lparam.0 as u32, None, None);
+                let _ = SHChangeNotification_Unlock(lock);
+                CHANGED.with_borrow(|changed| {
+                    if let Some(changed) = changed {
+                        // Full means a reload is due already.
+                        let _ = changed.try_send(());
+                    }
+                });
+                LRESULT(0)
+            }
             WM_INITMENUPOPUP | WM_DRAWITEM | WM_MEASUREITEM | WM_MENUCHAR => {
                 // Cloned out of the cell: the handler can re-enter this procedure.
                 let menu = ACTIVE.with_borrow(Clone::clone);
@@ -182,6 +220,15 @@ impl Drop for IdList {
     }
 }
 
+fn parse(path: &Path) -> windows::core::Result<IdList> {
+    let mut id = std::ptr::null_mut();
+    // SAFETY: the returned list is owned by `IdList`.
+    unsafe {
+        SHParseDisplayName(&HSTRING::from(path), None::<&IBindCtx>, &mut id, 0, None)?;
+    }
+    Ok(IdList(id))
+}
+
 struct Menu(HMENU);
 
 impl Drop for Menu {
@@ -193,26 +240,117 @@ impl Drop for Menu {
     }
 }
 
+/// Listens for Explorer's changes in `dir` instead of the previous one. Unlike watching the
+/// directory, this holds no handle that would keep its parents from being renamed.
+unsafe fn watch(hwnd: HWND, dir: &Path) -> windows::core::Result<()> {
+    let id = parse(dir)?;
+    let entry = SHChangeNotifyEntry {
+        pidl: id.0,
+        fRecursive: false.into(),
+    };
+    unsafe {
+        let _ = SHChangeNotifyDeregister(WATCH.get());
+        WATCH.set(SHChangeNotifyRegister(
+            hwnd,
+            SHCNRF_ShellLevel | SHCNRF_NewDelivery,
+            SHCNE_ALLEVENTS.0 as i32,
+            WM_SHELL_CHANGE,
+            1,
+            &entry,
+        ));
+    }
+    Ok(())
+}
+
+unsafe fn items_menu(paths: &[PathBuf]) -> windows::core::Result<IContextMenu> {
+    let ids = paths
+        .iter()
+        .map(|path| parse(path))
+        .collect::<windows::core::Result<Vec<_>>>()?;
+    let raw: Vec<*const ITEMIDLIST> = ids.iter().map(|id| id.0 as *const _).collect();
+    unsafe {
+        SHCreateShellItemArrayFromIDLists(&raw)?.BindToHandler(None::<&IBindCtx>, &BHID_SFUIObject)
+    }
+}
+
+/// Explorer's window adds Paste to a folder's menu itself, so the menu may come without it.
+unsafe fn add_paste(menu: HMENU, context: &IContextMenu) -> windows::core::Result<()> {
+    unsafe {
+        for index in 0..GetMenuItemCount(Some(menu)) {
+            // Submenus and separators have no command.
+            let Some(offset) = GetMenuItemID(menu, index)
+                .checked_sub(FIRST_ID)
+                .filter(|offset| *offset <= LAST_ID - FIRST_ID)
+            else {
+                continue;
+            };
+            let mut verb = [0u16; 64];
+            let found = context.GetCommandString(
+                offset as usize,
+                GCS_VERBW,
+                None,
+                PSTR(verb.as_mut_ptr().cast()),
+                verb.len() as u32,
+            );
+            if found.is_ok() && verb.starts_with(&"paste\0".encode_utf16().collect::<Vec<_>>()) {
+                return Ok(());
+            }
+        }
+        let state = if IsClipboardFormatAvailable(CF_HDROP.0.into()).is_ok() {
+            MF_ENABLED
+        } else {
+            MF_GRAYED
+        };
+        InsertMenuW(
+            menu,
+            0,
+            MF_BYPOSITION | MF_STRING | state,
+            PASTE_ID as usize,
+            w!("&Paste"),
+        )?;
+        InsertMenuW(menu, 1, MF_BYPOSITION | MF_SEPARATOR, 0, PCWSTR::null())
+    }
+}
+
+/// Runs the Paste that Explorer has on a folder as an item.
+unsafe fn paste_into(hwnd: HWND, folder: &Path) -> windows::core::Result<()> {
+    unsafe {
+        let context = items_menu(&[folder.to_path_buf()])?;
+        // Verbs are only known once the menu has been filled.
+        let menu = Menu(CreatePopupMenu()?);
+        context
+            .QueryContextMenu(menu.0, 0, FIRST_ID, LAST_ID, CMF_NORMAL)
+            .ok()?;
+        let info = CMINVOKECOMMANDINFO {
+            cbSize: size_of::<CMINVOKECOMMANDINFO>() as u32,
+            hwnd,
+            lpVerb: s!("paste"),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        context.InvokeCommand(&info)
+    }
+}
+
 unsafe fn show(hwnd: HWND, request: &Request) -> windows::core::Result<()> {
     unsafe {
-        let ids = request
-            .paths
-            .iter()
-            .map(|path| {
-                let mut id = std::ptr::null_mut();
-                SHParseDisplayName(
-                    &HSTRING::from(path.as_path()),
-                    None::<&IBindCtx>,
-                    &mut id,
-                    0,
-                    None,
-                )?;
-                Ok(IdList(id))
-            })
-            .collect::<windows::core::Result<Vec<_>>>()?;
-        let raw: Vec<*const ITEMIDLIST> = ids.iter().map(|id| id.0 as *const _).collect();
-        let items = SHCreateShellItemArrayFromIDLists(&raw)?;
-        let context: IContextMenu = items.BindToHandler(None::<&IBindCtx>, &BHID_SFUIObject)?;
+        let context: IContextMenu = match &request.target {
+            Target::Items(paths) => items_menu(paths)?,
+            Target::Folder(path) => {
+                let id = parse(path)?;
+                let folder: IShellFolder =
+                    SHBindToObject(None::<&IShellFolder>, id.0, None::<&IBindCtx>)?;
+                folder.CreateViewObject(hwnd)?
+            }
+        };
+
+        let dir = match &request.target {
+            Target::Items(paths) => paths[0].parent(),
+            Target::Folder(path) => Some(path.as_path()),
+        };
+        if let Some(dir) = dir {
+            watch(hwnd, dir)?;
+        }
 
         let menu = Menu(CreatePopupMenu()?);
         let flags = if request.extended {
@@ -221,8 +359,11 @@ unsafe fn show(hwnd: HWND, request: &Request) -> windows::core::Result<()> {
             CMF_NORMAL
         };
         context
-            .QueryContextMenu(menu.0, 0, FIRST_ID, 0x7FFF, flags)
+            .QueryContextMenu(menu.0, 0, FIRST_ID, LAST_ID, flags)
             .ok()?;
+        if let Target::Folder(_) = request.target {
+            add_paste(menu.0, &context)?;
+        }
         ACTIVE.set(Some(context.clone()));
 
         let mut at = POINT::default();
@@ -253,12 +394,26 @@ unsafe fn show(hwnd: HWND, request: &Request) -> windows::core::Result<()> {
         // Documented workaround so the next menu doesn't close at once.
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
 
-        if let Some(offset) = (picked.0 as u32).checked_sub(FIRST_ID) {
+        let picked = picked.0 as u32;
+        if picked == PASTE_ID
+            && let Target::Folder(path) = &request.target
+        {
+            paste_into(hwnd, path)?;
+        } else if let Some(offset) = picked.checked_sub(FIRST_ID) {
+            // Commands on a folder, such as a terminal, start in it.
+            let directory = match &request.target {
+                Target::Items(_) => None,
+                Target::Folder(path) => Some(HSTRING::from(path.as_path())),
+            };
             let info = CMINVOKECOMMANDINFOEX {
                 cbSize: size_of::<CMINVOKECOMMANDINFOEX>() as u32,
-                fMask: CMIC_MASK_PTINVOKE,
+                fMask: CMIC_MASK_PTINVOKE | SEE_MASK_UNICODE,
                 hwnd,
                 lpVerb: PCSTR(offset as usize as *const u8),
+                lpVerbW: PCWSTR(offset as usize as *const u16),
+                lpDirectoryW: directory
+                    .as_ref()
+                    .map_or(PCWSTR::null(), |path| PCWSTR(path.as_ptr())),
                 nShow: SW_SHOWNORMAL.0,
                 ptInvoke: at,
                 ..Default::default()

@@ -55,7 +55,8 @@ actions! {
     RenameInEditor "rename-in-editor" ["R"] "Rename the marked files, or all, in the editor";
     Create "create" ["a"] "Create a file, or a directory with a trailing /";
     Edit "edit" ["e"] "Open in the editor";
-    ContextMenu "context-menu" ["\\", "<Menu>", "<S-F10>"] "Open the Explorer context menu (Windows)";
+    ContextMenu "context-menu" ["\\", "<Menu>", "<S-F10>"] "Open the Explorer menu of the files (Windows)";
+    FolderMenu "folder-menu" ["|"] "Open the Explorer menu of this directory (Windows)";
     Search "search" ["/"] "Search by name, in romaji too";
     SearchNext "search-next" ["n"] "Go to the next match";
     SearchPrevious "search-previous" ["N"] "Go to the previous match";

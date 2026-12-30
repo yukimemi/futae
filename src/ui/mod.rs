@@ -58,6 +58,14 @@ struct Register {
     paths: HashSet<PathBuf>,
 }
 
+/// What the Explorer menu is about.
+#[derive(Clone, Copy)]
+enum MenuOf {
+    Files,
+    /// The directory the pane shows.
+    Folder,
+}
+
 enum Prompt {
     Text {
         kind: TextPrompt,
@@ -247,11 +255,7 @@ impl Filer {
             quitting: false,
             focus,
             #[cfg(windows)]
-            shell_menu: if cx.is_test() {
-                None
-            } else {
-                shell_menu::ShellMenu::start()
-            },
+            shell_menu: Self::start_shell_menu(cx),
         };
         if let Some(warning) = warning {
             this.log(Level::Error, warning, cx);
@@ -592,7 +596,8 @@ impl Filer {
                 self.open_prompt(TextPrompt::Create(dir), String::new(), 0, window, cx);
             }
             Action::Edit => self.edit(cx),
-            Action::ContextMenu => self.context_menu(false, false, window, cx),
+            Action::ContextMenu => self.context_menu(MenuOf::Files, false, false, window, cx),
+            Action::FolderMenu => self.context_menu(MenuOf::Folder, false, false, window, cx),
             Action::Search => {
                 let origin = pane.cursor;
                 self.open_prompt(
@@ -936,6 +941,7 @@ impl Filer {
 
     fn context_menu(
         &mut self,
+        of: MenuOf,
         at_mouse: bool,
         extended: bool,
         window: &mut Window,
@@ -946,21 +952,34 @@ impl Filer {
             && let Some(hwnd) = shell_menu::hwnd(window)
         {
             let side = &self.sides[self.active];
-            let targets = if at_mouse {
-                side.pane.targets_at(side.pane.cursor)
-            } else {
-                side.pane.targets()
+            let target = match of {
+                MenuOf::Folder => Some(shell_menu::Target::Folder(side.pane.dir.clone())),
+                MenuOf::Files => {
+                    let targets = if at_mouse {
+                        side.pane.targets_at(side.pane.cursor)
+                    } else {
+                        side.pane.targets()
+                    };
+                    let paths: Vec<_> = targets
+                        .into_iter()
+                        .map(|entry| entry.path.clone())
+                        .collect();
+                    (!paths.is_empty()).then_some(shell_menu::Target::Items(paths))
+                }
             };
-            let paths: Vec<_> = targets
-                .into_iter()
-                .map(|entry| entry.path.clone())
-                .collect();
-            if !paths.is_empty() {
+            if let Some(target) = target {
                 let at = (!at_mouse).then(|| {
                     let state = side.scroll.0.borrow();
                     let bounds = state.base_handle.bounds();
-                    let row = render::row_height(&self.config) * (side.pane.cursor + 1) as f32;
-                    let y = bounds.top() + state.base_handle.offset().y + row;
+                    let y = match of {
+                        MenuOf::Folder => bounds.top(),
+                        MenuOf::Files => {
+                            let rows = (side.pane.cursor + 1) as f32;
+                            bounds.top()
+                                + state.base_handle.offset().y
+                                + render::row_height(&self.config) * rows
+                        }
+                    };
                     shell_menu::to_screen(
                         hwnd,
                         bounds.left() + gpui::px(24.),
@@ -969,7 +988,7 @@ impl Filer {
                     )
                 });
                 menu.show(shell_menu::Request {
-                    paths,
+                    target,
                     at,
                     extended,
                     return_to: hwnd,
@@ -977,12 +996,33 @@ impl Filer {
             }
             return;
         }
-        let _ = (at_mouse, extended, window);
+        let _ = (of, at_mouse, extended, window);
         self.log(
             Level::Info,
             "the context menu is only available on Windows",
             cx,
         );
+    }
+
+    #[cfg(windows)]
+    fn start_shell_menu(cx: &mut Context<Self>) -> Option<shell_menu::ShellMenu> {
+        if cx.is_test() {
+            return None;
+        }
+        let (menu, changes) = shell_menu::ShellMenu::start()?;
+        cx.spawn(async move |this, cx| {
+            while changes.recv().await.is_ok() {
+                // One command reports many changes.
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(100))
+                    .await;
+                if this.update(cx, |this, cx| this.reload(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Some(menu)
     }
 
     #[cfg(windows)]
