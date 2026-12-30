@@ -60,6 +60,7 @@ Without directories futae opens the ones in the config, or the ones that were op
 | `e` | Open in the editor |
 | `za` | Show hidden files |
 | `go` | Show this directory in the other pane |
+| `ge` | Show the file in Explorer, Finder or the desktop's file manager |
 | `Ctrl-w o` `Ctrl-w v` | One pane, two panes |
 | `Ctrl-c` | Cancel the running file operation |
 | `?` | All keys |
@@ -117,7 +118,7 @@ w = '{{ vars.work }}'
 s = '{% if is_windows() %}C:/Windows{% else %}/usr{% endif %}'
 ```
 
-Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `context-menu` `folder-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
+Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `file-manager` `context-menu` `folder-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
 
 ## License
 
