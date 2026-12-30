@@ -96,7 +96,10 @@ impl TextPrompt {
 enum Confirm {
     Trash(Vec<PathBuf>),
     Delete(Vec<PathBuf>),
-    Rename(Vec<names::Rename>),
+    Rename {
+        renames: Vec<names::Rename>,
+        saved: std::sync::Arc<edit_names::Saved>,
+    },
     Conflict {
         mode: Mode,
         sources: Vec<PathBuf>,
@@ -115,7 +118,7 @@ impl Confirm {
                 "Delete {} for good? This can't be undone.  [y] yes  [n] no",
                 items(paths.len())
             ),
-            Self::Rename(renames) => {
+            Self::Rename { renames, .. } => {
                 format!("Rename {}?  [y] yes  [n] no", items(renames.len()))
             }
             Self::Conflict { conflicts, .. } => {
@@ -728,6 +731,10 @@ impl Filer {
     }
 
     fn answer(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let ("y", Some(Prompt::Confirm(Confirm::Rename { saved, .. }))) = (key, &self.prompt) {
+            self.confirm_names(saved.clone(), cx);
+            return;
+        }
         let Some(Prompt::Confirm(confirm)) = self.prompt.take() else {
             return;
         };
@@ -735,10 +742,6 @@ impl Filer {
             (_, "<Esc>" | "n" | "<C-c>") => None,
             (Confirm::Trash(paths), "y") => Some(Job::Trash(paths)),
             (Confirm::Delete(paths), "y") => Some(Job::Delete(paths)),
-            (Confirm::Rename(renames), "y") => {
-                self.name_edit = None;
-                Some(Job::RenameAll(renames))
-            }
             (
                 Confirm::Conflict {
                     mode,

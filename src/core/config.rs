@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -56,13 +56,21 @@ impl Config {
             return Self::read(&[path.to_path_buf()])
                 .with_context(|| format!("loading {}", path.display()));
         }
-        let Some(dir) = dirs::config_dir()
-            .map(|dir| dir.join("futae"))
-            .filter(|dir| dir.is_dir())
-        else {
-            return Ok(Self::default());
-        };
-        let files = teravars::discover_config_files(&dir)
+        let dir = dirs::config_dir()
+            .context("no config directory")?
+            .join("futae");
+        Self::load_dir(&dir)
+    }
+
+    fn load_dir(dir: &Path) -> Result<Self> {
+        match fs::metadata(dir) {
+            Ok(metadata) => ensure!(metadata.is_dir(), "{} is not a directory", dir.display()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("accessing {}", dir.display()));
+            }
+        }
+        let files = teravars::discover_config_files(dir)
             .with_context(|| format!("looking for config files in {}", dir.display()))?;
         Self::read(&files).with_context(|| format!("loading config from {}", dir.display()))
     }
@@ -146,6 +154,21 @@ mod tests {
         ] {
             assert!(read(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn only_a_missing_config_directory_uses_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("futae");
+        assert!(Config::load_dir(&dir).unwrap().auto_update);
+
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("config.toml"), "auto_update = false").unwrap();
+        assert!(!Config::load_dir(&dir).unwrap().auto_update);
+
+        // An invalid path fails metadata lookup with an error other than NotFound.
+        assert!(Config::load_dir(&temp.path().join("invalid\0path")).is_err());
+        assert!(Config::load_dir(&dir.join("config.toml")).is_err());
     }
 
     /// The examples in the README have to load.

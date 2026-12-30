@@ -209,7 +209,7 @@ fn names_edited_in_the_editor_are_applied_after_asking(cx: &mut TestAppContext) 
     let f = fixture();
     let (filer, mut cx) = open(&f, cx);
     let mut time = std::time::SystemTime::now();
-    let mut save = |text: &str, cx: &mut VisualTestContext| {
+    let mut save = |text: &str, cx: &VisualTestContext| {
         let file = filer.read_with(cx, |filer, _| {
             let edit = filer.name_edit.as_ref().unwrap();
             edit.dir.path().join("rename.txt")
@@ -219,30 +219,41 @@ fn names_edited_in_the_editor_are_applied_after_asking(cx: &mut TestAppContext) 
         time += std::time::Duration::from_secs(1);
         let saved = fs::File::options().write(true).open(&file).unwrap();
         saved.set_modified(time).unwrap();
+        file
+    };
+    let settle = |cx: &mut VisualTestContext| {
         for _ in 0..4 {
             cx.advance_clock(std::time::Duration::from_millis(400));
             cx.run_until_parked();
         }
-        file
     };
     let asked = |cx: &VisualTestContext| {
         filer.read_with(cx, |filer, _| {
-            matches!(filer.prompt, Some(Prompt::Confirm(Confirm::Rename(_))))
+            matches!(filer.prompt, Some(Prompt::Confirm(Confirm::Rename { .. })))
         })
     };
     cx.simulate_keystrokes("shift-r");
-    save("one line\n", &mut cx);
+    save("one line\n", &cx);
+    settle(&mut cx);
     assert!(!asked(&cx), "refused");
-    save("b.txt\na.txt\n議事録.txt\n", &mut cx);
+    save("b.txt\na.txt\n議事録.txt\n", &cx);
+    settle(&mut cx);
     assert!(asked(&cx));
     // Declined, then saved again as it is, then with something else.
     cx.simulate_keystrokes("n");
     assert!(!asked(&cx));
-    save("b.txt\na.txt\n議事録.txt\n", &mut cx);
+    save("b.txt\na.txt\n議事録.txt\n", &cx);
+    settle(&mut cx);
     assert!(asked(&cx), "the same names can be saved again");
-    let file = save("b.txt\na.txt\n新.txt\n", &mut cx);
-    assert_eq!(names(&f.left), ["a.txt", "b.txt", "議事録.txt"]);
+    let file = save("b.txt\na.txt\n新.txt\n", &cx);
     cx.simulate_keystrokes("y");
+    cx.run_until_parked();
+    assert_eq!(fs::read_to_string(f.left.join("a.txt")).unwrap(), "a.txt");
+    assert_eq!(names(&f.left), ["a.txt", "b.txt", "議事録.txt"]);
+    settle(&mut cx);
+    assert!(asked(&cx), "the newer save needs its own approval");
+    cx.simulate_keystrokes("y");
+    cx.run_until_parked();
     assert_eq!(names(&f.left), ["a.txt", "b.txt", "新.txt"]);
     assert_eq!(fs::read_to_string(f.left.join("a.txt")).unwrap(), "b.txt");
     assert!(!file.exists(), "the list is gone");

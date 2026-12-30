@@ -607,7 +607,7 @@ impl Render for Filer {
                         el.child(self.render_bookmarks(cx))
                     })
                     .children(match &self.prompt {
-                        Some(Prompt::Confirm(Confirm::Rename(renames))) => {
+                        Some(Prompt::Confirm(Confirm::Rename { renames, .. })) => {
                             Some(self.render_renames(renames))
                         }
                         _ => None,
