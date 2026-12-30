@@ -8,10 +8,12 @@ pub enum Ex {
     Mkdir(String),
     Sort { key: SortKey, reverse: bool },
     Delete,
+    DeleteBookmarks(Vec<char>),
     Quit { force: bool },
 }
 
-pub const USAGE: &str = "commands: cd DIR, mkdir NAME, sort name|ext|size|time [!], delete, q, q!";
+pub const USAGE: &str =
+    "commands: cd DIR, mkdir NAME, sort name|ext|size|time [!], delete, delmarks LETTERS, q, q!";
 
 pub fn parse(line: &str) -> Result<Ex, String> {
     let line = line.trim();
@@ -38,6 +40,10 @@ pub fn parse(line: &str) -> Result<Ex, String> {
             };
             Ok(Ex::Sort { key, reverse })
         }
+        "delmarks" => required().map(|keys| {
+            let keys = keys.chars().filter(|key| !key.is_whitespace());
+            Ex::DeleteBookmarks(keys.collect())
+        }),
         "delete" if argument.is_empty() => Ok(Ex::Delete),
         "q" | "quit" => Ok(Ex::Quit { force: false }),
         "q!" | "quit!" => Ok(Ex::Quit { force: true }),
@@ -60,8 +66,12 @@ mod tests {
             })
         );
         assert_eq!(parse("q!"), Ok(Ex::Quit { force: true }));
+        assert_eq!(
+            parse("delmarks a bc"),
+            Ok(Ex::DeleteBookmarks(vec!['a', 'b', 'c']))
+        );
         // An argument means the user expected something else than deleting the selection.
-        for line in ["mkdir", "sort colour", "delete foo.txt", "nope"] {
+        for line in ["mkdir", "delmarks", "sort colour", "delete foo.txt", "nope"] {
             assert!(parse(line).is_err(), "{line}");
         }
     }

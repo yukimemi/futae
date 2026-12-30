@@ -1765,14 +1765,16 @@ dependencies = [
 
 [[package]]
 name = "futae"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "async-channel",
  "clap",
  "dirs",
+ "encoding_rs",
  "gpui",
  "gpui_platform",
+ "image",
  "jiff",
  "kiri-migemo",
  "natord",

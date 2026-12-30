@@ -1,0 +1,296 @@
+//! What the preview shows for a file. Reads no more of it than that takes.
+
+use std::{
+    fs::{self, File},
+    io::{self, Cursor, Read},
+    path::Path,
+};
+
+use encoding_rs::{EUC_JP, Encoding, SHIFT_JIS, WINDOWS_1252};
+use image::{
+    DynamicImage, ImageDecoder, ImageReader,
+    codecs::png::{CompressionType, FilterType, PngEncoder},
+};
+
+use super::{
+    human_size, items,
+    pane::{ListOptions, list},
+};
+
+const TEXT_BYTES: u64 = 256 * 1024;
+/// Laying out a line costs time for all of it, and minified files are one line.
+const LINE_CHARS: usize = 4000;
+const SVG_BYTES: u64 = 4 * 1024 * 1024;
+/// More pixels than a pane has.
+const IMAGE_SIDE: u32 = 2048;
+
+pub struct Preview {
+    /// Size, encoding and the like, for the header.
+    pub note: String,
+    pub body: Body,
+}
+
+pub enum Body {
+    Lines(Vec<String>),
+    Png(Vec<u8>),
+    Svg(Vec<u8>),
+    Message(String),
+}
+
+pub fn load(path: &Path, options: ListOptions) -> Preview {
+    read(path, options).unwrap_or_else(|error| Preview {
+        note: String::new(),
+        body: Body::Message(error.to_string()),
+    })
+}
+
+fn read(path: &Path, options: ListOptions) -> io::Result<Preview> {
+    let metadata = fs::metadata(path)?;
+    if metadata.is_dir() {
+        let entries = list(path, options)?;
+        let names = entries.iter().map(|entry| {
+            let slash = if entry.is_dir { "/" } else { "" };
+            format!("{}{slash}", entry.name)
+        });
+        return Ok(Preview {
+            note: items(entries.len()),
+            body: Body::Lines(names.collect()),
+        });
+    }
+    let size = human_size(metadata.len());
+    let message = |text: &str| Preview {
+        note: size.clone(),
+        body: Body::Message(text.into()),
+    };
+    // Opening a pipe would wait for its other end.
+    if !metadata.is_file() {
+        return Ok(message("not a regular file"));
+    }
+    if is_online_only(&metadata) {
+        return Ok(message("online only; not downloaded for the preview"));
+    }
+    let is_svg = path
+        .extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"));
+    if is_svg && metadata.len() <= SVG_BYTES {
+        return Ok(Preview {
+            note: size,
+            body: Body::Svg(fs::read(path)?),
+        });
+    }
+
+    let mut head = Vec::new();
+    File::open(path)?.take(TEXT_BYTES).read_to_end(&mut head)?;
+    let mut broken = None;
+    if image::guess_format(&head).is_ok_and(|format| format.reading_enabled()) {
+        match read_image(path) {
+            Ok((png, width, height)) => {
+                return Ok(Preview {
+                    note: format!("{width} × {height}  {size}"),
+                    body: Body::Png(png),
+                });
+            }
+            // Text can start like an image: two letters are enough for BMP.
+            Err(error) => broken = Some(error),
+        }
+    }
+    let truncated = metadata.len() > head.len() as u64;
+    Ok(match decode(&head, truncated) {
+        Some((text, encoding)) => Preview {
+            note: if truncated {
+                format!("{encoding}  first {} of {size}", human_size(TEXT_BYTES))
+            } else {
+                format!("{encoding}  {size}")
+            },
+            body: Body::Lines(text.lines().map(display_line).collect()),
+        },
+        None => match broken {
+            Some(error) => message(&error.to_string()),
+            None => message("binary file"),
+        },
+    })
+}
+
+/// Files of OneDrive and the like that are downloaded by reading them.
+#[cfg(windows)]
+fn is_online_only(metadata: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_OFFLINE: u32 = 0x1000;
+    const FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS: u32 = 0x40_0000;
+    metadata.file_attributes() & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)
+        != 0
+}
+
+#[cfg(not(windows))]
+fn is_online_only(_: &fs::Metadata) -> bool {
+    false
+}
+
+/// The image upright and no larger than needed, as PNG, and its real dimensions.
+fn read_image(path: &Path) -> image::ImageResult<(Vec<u8>, u32, u32)> {
+    let mut decoder = ImageReader::open(path)?
+        .with_guessed_format()?
+        .into_decoder()?;
+    let orientation = decoder.orientation()?;
+    let mut image = DynamicImage::from_decoder(decoder)?;
+    image.apply_orientation(orientation);
+    let (width, height) = (image.width(), image.height());
+    if width.max(height) > IMAGE_SIDE {
+        image = image.thumbnail(IMAGE_SIDE, IMAGE_SIDE);
+    }
+    let mut png = Vec::new();
+    let encoder = PngEncoder::new_with_quality(
+        Cursor::new(&mut png),
+        CompressionType::Fast,
+        FilterType::Adaptive,
+    );
+    DynamicImage::from(image.into_rgba8()).write_with_encoder(encoder)?;
+    Ok((png, width, height))
+}
+
+/// `None` for binary data. `truncated` data may end within a character.
+fn decode(bytes: &[u8], truncated: bool) -> Option<(String, &'static str)> {
+    if let Some((encoding, bom)) = Encoding::for_bom(bytes) {
+        let (text, _) = encoding.decode_without_bom_handling(&bytes[bom..]);
+        return Some((text.into_owned(), encoding.name()));
+    }
+    if bytes.contains(&0) {
+        return None;
+    }
+    let bytes = match bytes.iter().rposition(|&byte| byte == b'\n') {
+        Some(end) if truncated => &bytes[..end],
+        _ => bytes,
+    };
+    match std::str::from_utf8(bytes) {
+        Ok(text) => return Some((text.into(), "UTF-8")),
+        Err(error) if truncated && error.error_len().is_none() => {
+            let text = String::from_utf8_lossy(&bytes[..error.valid_up_to()]);
+            return Some((text.into_owned(), "UTF-8"));
+        }
+        Err(_) => {}
+    }
+    // Most EUC-JP is valid Shift_JIS too, but reads as a string of half-width katakana.
+    let half_width = |text: &str| {
+        text.chars()
+            .filter(|c| ('\u{ff61}'..='\u{ff9f}').contains(c))
+            .count()
+    };
+    let japanese = [SHIFT_JIS, EUC_JP]
+        .into_iter()
+        .filter_map(|encoding| {
+            let text = encoding.decode_without_bom_handling_and_without_replacement(bytes)?;
+            Some((text.into_owned(), encoding.name()))
+        })
+        .min_by_key(|(text, _)| half_width(text));
+    if japanese.is_some() {
+        return japanese;
+    }
+    let is_text = bytes
+        .iter()
+        .all(|&byte| byte >= b' ' || matches!(byte, b'\t' | b'\n' | b'\r' | 0x0c | 0x1b));
+    is_text.then(|| {
+        let (text, _) = WINDOWS_1252.decode_without_bom_handling(bytes);
+        (text.into_owned(), WINDOWS_1252.name())
+    })
+}
+
+fn display_line(line: &str) -> String {
+    let mut shown = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    for c in chars.by_ref().take(LINE_CHARS) {
+        match c {
+            '\t' => shown.push_str("    "),
+            c if c.is_control() => shown.push('\u{fffd}'),
+            c => shown.push(c),
+        }
+    }
+    if chars.next().is_some() {
+        shown.push('…');
+    }
+    shown
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn preview(name: &str, bytes: &[u8]) -> Preview {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(name);
+        fs::write(&path, bytes).unwrap();
+        load(&path, ListOptions::default())
+    }
+
+    fn lines(preview: &Preview) -> &[String] {
+        match &preview.body {
+            Body::Lines(lines) => lines,
+            _ => panic!("not text: {}", preview.note),
+        }
+    }
+
+    #[test]
+    fn detects_japanese_encodings() {
+        let text = "議事録を書きました。\nカタカナとabc";
+        let (sjis, ..) = SHIFT_JIS.encode(text);
+        let (euc, ..) = EUC_JP.encode(text);
+        let utf16: Vec<u8> = [0xfeff]
+            .into_iter()
+            .chain(text.encode_utf16())
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        for (bytes, name) in [
+            (text.as_bytes(), "UTF-8"),
+            (&*sjis, "Shift_JIS"),
+            (&*euc, "EUC-JP"),
+            (&utf16, "UTF-16LE"),
+        ] {
+            let preview = preview("a.txt", bytes);
+            assert!(preview.note.starts_with(name), "{name}: {}", preview.note);
+            assert_eq!(lines(&preview), ["議事録を書きました。", "カタカナとabc"]);
+        }
+    }
+
+    #[test]
+    fn a_long_file_is_cut_between_characters() {
+        // One line, so there is no line end to cut at, and the limit falls within a character.
+        let preview = preview("a.txt", "あ".repeat(100_000).as_bytes());
+        assert!(preview.note.contains("first 256K"), "{}", preview.note);
+        let [line] = lines(&preview) else { panic!() };
+        assert_eq!(line.chars().count(), LINE_CHARS + 1);
+        assert!(!line.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn text_that_starts_like_an_image_is_text() {
+        assert_eq!(
+            lines(&preview("a.txt", b"BMW\tis a car")),
+            ["BMW    is a car"]
+        );
+        assert!(lines(&preview("empty", b"")).is_empty());
+    }
+
+    #[test]
+    fn binary_and_missing_files_are_explained() {
+        for preview in [
+            preview("a.bin", &[1, 0, 2]),
+            load(Path::new("/no/such/file"), ListOptions::default()),
+        ] {
+            assert!(matches!(preview.body, Body::Message(_)));
+        }
+    }
+
+    #[test]
+    fn large_images_shrink_but_report_their_size() {
+        let mut png = Vec::new();
+        DynamicImage::new_rgb8(3000, 1000)
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        // The content decides, not the name.
+        let preview = preview("photo.txt", &png);
+        assert!(preview.note.starts_with("3000 × 1000"), "{}", preview.note);
+        let Body::Png(shown) = preview.body else {
+            panic!()
+        };
+        assert_eq!(image::load_from_memory(&shown).unwrap().width(), IMAGE_SIDE);
+    }
+}

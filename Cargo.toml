@@ -1,6 +1,6 @@
 [package]
 name = "futae"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Keyboard-driven two-pane file manager with vim keys"
@@ -14,10 +14,12 @@ anyhow = "1.0.105"
 async-channel = "2.5.0"
 clap = { version = "4.6.10", features = ["derive"] }
 dirs = "6"
+encoding_rs = "0.8.44"
 # Builds from this repository use the git revision. The crate on crates.io falls back to the
 # release, which can't drag files out of the window on Windows.
 gpui = { version = "0.3.0", git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37" }
 gpui_platform = { version = "0.3.0", git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37", features = ["font-kit", "wayland", "x11"] }
+image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 jiff = "1.1.1"
 kiri-migemo = "0.13.1"
 natord = "1.0.9"
@@ -42,6 +44,7 @@ windows = { version = "0.62", features = [
   "Win32_System_LibraryLoader",
   "Win32_System_Ole",
   "Win32_System_Registry",
+  "Win32_UI_Controls",
   "Win32_UI_Shell",
   "Win32_UI_Shell_Common",
   "Win32_UI_WindowsAndMessaging",

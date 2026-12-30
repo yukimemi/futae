@@ -9,7 +9,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use super::{expand_path, keymap::Keymap, pane::SortKey};
+use super::{keymap::Keymap, pane::SortKey};
 
 #[derive(Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -22,6 +22,8 @@ pub struct Config {
     pub editor: Vec<String>,
     pub font_family: Option<String>,
     pub font_size: f32,
+    pub preview_font_family: Option<String>,
+    pub icons: bool,
     pub bookmarks: BTreeMap<char, String>,
     pub keys: BTreeMap<String, String>,
 }
@@ -37,6 +39,8 @@ impl Default for Config {
             editor: Vec::new(),
             font_family: None,
             font_size: 14.,
+            preview_font_family: None,
+            icons: true,
             bookmarks: BTreeMap::new(),
             keys: BTreeMap::new(),
         }
@@ -80,13 +84,7 @@ impl Config {
     }
 
     pub fn keymap(&self) -> Result<Keymap> {
-        let home = std::env::home_dir().unwrap_or_default();
-        let bookmarks = self
-            .bookmarks
-            .iter()
-            .map(|(&key, path)| (key, expand_path(path, &home)))
-            .collect();
-        Keymap::new(&self.keys, &bookmarks)
+        Keymap::new(&self.keys)
     }
 }
 
