@@ -4,6 +4,8 @@
 
 A keyboard-driven two-pane file manager with vim keys, for Windows, macOS and Linux. Built with Rust and [GPUI](https://gpui.rs/).
 
+![futae: preview, search in romaji, copy to the other pane, trash and undo](https://raw.githubusercontent.com/yukimemi/futae/main/demo/demo.gif)
+
 The screen is two file lists and a log, in the tradition of あふｗ. The keys follow vim and [vifm](https://vifm.info/).
 
 - **Two lists, nothing else.** No parent column and no permanent preview: name, size and date get all the room.
@@ -151,6 +153,10 @@ Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` 
 ```
 
 Each request gets a reply with its `id` and a `result` or an `error`. File operations are queued, and a `finished` event with their `request` says how they went, and what was moved where. The methods are described in [serve.rs](src/core/serve.rs).
+
+## Demo
+
+The GIF above is recorded from the real window by `demo/record.py`. The **Regenerate demo GIF** workflow records it again; run on `main`, it opens a pull request with the new one. `bash demo/regen.sh` does the same on Linux, with the packages listed in the workflow.
 
 ## License
 
