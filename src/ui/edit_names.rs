@@ -94,7 +94,11 @@ impl Filer {
                 let (plan, saved) = plan.await;
                 let updated = this.update_in(cx, |this, window, cx| {
                     this.names_saved(plan, saved, cx);
-                    window.activate_window();
+                    // Not for mistakes: with an editor that saves by itself, those are only
+                    // names that aren't finished yet.
+                    if let Some(Prompt::Confirm(Confirm::Rename { .. })) = this.prompt {
+                        window.activate_window();
+                    }
                 });
                 if updated.is_err() {
                     return;
