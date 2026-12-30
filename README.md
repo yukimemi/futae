@@ -8,7 +8,7 @@ The screen is two file lists and a log, in the tradition of あふｗ. The keys 
 
 - **Two lists, nothing else.** No parent column and no permanent preview: name, size and date get all the room.
 - **Careful with files.** Copies get their real name only once they are complete, existing files are never overwritten, and `u` undoes copies, moves, renames and trashing.
-- **A preview when you ask for it.** `w` shows the text, image or directory under the cursor in place of the other pane.
+- **A preview when you ask for it.** `w` shows the text, image or directory under the cursor in place of the other pane. The images next to it are read ahead.
 - **Explorer's icons**, including those of each program (Windows). Other systems get plain file and folder icons.
 - **Works in the background.** Copies and moves queue up with a progress bar while you keep browsing.
 - **Japanese search.** `/giji` finds `議事録.txt`, through Migemo.
@@ -60,6 +60,7 @@ Without directories futae opens the ones in the config, or the ones that were op
 | `e` | Open in the editor |
 | `za` | Show hidden files |
 | `go` | Show this directory in the other pane |
+| `ge` | Show the file in Explorer, Finder or the desktop's file manager |
 | `Ctrl-w o` `Ctrl-w v` | One pane, two panes |
 | `Ctrl-c` | Cancel the running file operation |
 | `?` | All keys |
@@ -117,7 +118,7 @@ w = '{{ vars.work }}'
 s = '{% if is_windows() %}C:/Windows{% else %}/usr{% endif %}'
 ```
 
-Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `context-menu` `folder-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
+Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `file-manager` `context-menu` `folder-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
 
 ## License
 

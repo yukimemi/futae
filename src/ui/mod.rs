@@ -645,6 +645,10 @@ impl Filer {
                 self.open_prompt(TextPrompt::Create(dir), String::new(), 0, window, cx);
             }
             Action::Edit => self.edit(cx),
+            Action::FileManager => match pane.entries.get(pane.cursor) {
+                Some(entry) => cx.reveal_path(&entry.path),
+                None => cx.open_with_system(&pane.dir),
+            },
             Action::ContextMenu => self.context_menu(MenuOf::Files, false, false, window, cx),
             Action::FolderMenu => self.context_menu(MenuOf::Folder, false, false, window, cx),
             Action::Search => {
