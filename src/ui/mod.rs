@@ -50,6 +50,8 @@ struct Side {
     loading: Option<Task<()>>,
     /// The directory changed while it was being read.
     stale: bool,
+    /// A background refresh is due once the listing and visual selection are idle.
+    refresh_pending: bool,
 }
 
 /// What `p` pastes.
@@ -191,10 +193,11 @@ impl Filer {
         // have the focus.
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
-                this.reload(cx);
+                this.request_refresh(cx);
             }
         })
         .detach();
+        cx.observe_self(Self::flush_refreshes).detach();
         cx.observe_self(Self::sync_preview).detach();
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
@@ -233,6 +236,7 @@ impl Filer {
                 scroll: UniformListScrollHandle::new(),
                 loading: None,
                 stale: false,
+                refresh_pending: false,
             }),
             active: 0,
             only: false,
@@ -363,7 +367,36 @@ impl Filer {
         }
     }
 
+    fn request_refresh(&mut self, cx: &mut Context<Self>) {
+        for side in &mut self.sides {
+            side.refresh_pending = true;
+        }
+        self.flush_refreshes(cx);
+    }
+
+    fn flush_refreshes(&mut self, cx: &mut Context<Self>) {
+        for side in 0..self.sides.len() {
+            let this = &mut self.sides[side];
+            if this.refresh_pending && this.loading.is_none() && this.pane.visual_anchor.is_none() {
+                this.refresh_pending = false;
+                let dir = this.pane.dir.clone();
+                self.start_load(side, dir, None, true, cx);
+            }
+        }
+    }
+
     fn load(&mut self, side: usize, dir: PathBuf, focus: Option<String>, cx: &mut Context<Self>) {
+        self.start_load(side, dir, focus, false, cx);
+    }
+
+    fn start_load(
+        &mut self,
+        side: usize,
+        dir: PathBuf,
+        focus: Option<String>,
+        refresh: bool,
+        cx: &mut Context<Self>,
+    ) {
         let options = self.options;
         let listing = cx.background_executor().spawn({
             let dir = dir.clone();
@@ -372,8 +405,10 @@ impl Filer {
         self.sides[side].stale = false;
         self.sides[side].loading = Some(cx.spawn(async move |this, cx| {
             let result = listing.await;
-            this.update(cx, |this, cx| this.loaded(side, dir, focus, result, cx))
-                .ok();
+            this.update(cx, |this, cx| {
+                this.loaded(side, dir, focus, result, refresh, cx)
+            })
+            .ok();
         }));
     }
 
@@ -383,11 +418,17 @@ impl Filer {
         dir: PathBuf,
         focus: Option<String>,
         result: io::Result<Vec<Entry>>,
+        refresh: bool,
         cx: &mut Context<Self>,
     ) {
         let this = &mut self.sides[side];
         this.loading = None;
         match result {
+            // Visual mode may have started while the listing was being read. Replacing it now
+            // would end the selection and change the set of files the next command acts on.
+            _ if refresh && this.pane.visual_anchor.is_some() => {
+                this.refresh_pending = true;
+            }
             Ok(entries) => {
                 let moved = dir != this.pane.dir;
                 let cursor = this.pane.cursor;
@@ -1031,7 +1072,10 @@ impl Filer {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(100))
                     .await;
-                if this.update(cx, |this, cx| this.reload(cx)).is_err() {
+                if this
+                    .update(cx, |this, cx| this.request_refresh(cx))
+                    .is_err()
+                {
                     break;
                 }
             }
