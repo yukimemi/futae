@@ -20,6 +20,7 @@ fast_image_resize = { version = "6.2.0", features = ["image"] }
 # release, which can't drag files out of the window on Windows.
 gpui = { version = "0.3.0", git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37" }
 gpui_platform = { version = "0.3.0", git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37", features = ["font-kit", "wayland", "x11"] }
+heifer = { version = "1.12.1", default-features = false, features = ["heic"] }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 jiff = "1.1.1"
 kaishin = "0.7.5"
