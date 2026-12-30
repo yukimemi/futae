@@ -38,7 +38,8 @@ struct Request {
 #[serde(tag = "method", rename_all = "snake_case")]
 enum Call {
     Hello,
-    /// A row's `path` is null when it isn't valid Unicode, since JSON can't carry it exactly.
+    /// `root` and a row's `path` are null when they aren't valid Unicode, since JSON can't carry
+    /// them exactly.
     Tree {
         root: PathBuf,
         #[serde(default)]
@@ -276,7 +277,7 @@ impl<W: Write> Server<W> {
                 })
             })
             .collect();
-        Ok(json!({ "root": root.to_string_lossy(), "rows": rows, "cursor": cursor }))
+        Ok(json!({ "root": root.to_str(), "rows": rows, "cursor": cursor }))
     }
 
     fn report(&self, event: Event) {

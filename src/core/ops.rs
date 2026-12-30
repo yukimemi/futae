@@ -132,7 +132,8 @@ impl Job {
                 conflict,
             } => {
                 if mode == Mode::Copy {
-                    run.progress.total = sources.iter().map(|source| tree_size(source)).sum();
+                    run.progress.total =
+                        sources.iter().map(|source| tree_size(source, cancel)).sum();
                 }
                 run.each(sources, |run, source| {
                     run.transfer(source, &dest, mode, conflict)
@@ -390,7 +391,7 @@ impl Run<'_> {
     }
 
     fn move_by_copy(&mut self, source: &Path, target: &Path, replace: bool) -> io::Result<()> {
-        self.progress.total += tree_size(source);
+        self.progress.total += tree_size(source, self.cancel);
         let dest = target
             .parent()
             .ok_or_else(|| invalid("no parent directory"))?;
@@ -708,7 +709,11 @@ fn free_name(path: &Path) -> PathBuf {
         .expect("some number is free")
 }
 
-fn tree_size(path: &Path) -> u64 {
+/// Stops counting once cancelled, so that a cancelled job doesn't walk the sources first.
+fn tree_size(path: &Path, cancel: &AtomicBool) -> u64 {
+    if cancel.load(Ordering::Relaxed) {
+        return 0;
+    }
     let Ok(metadata) = fs::symlink_metadata(path) else {
         return 0;
     };
@@ -716,7 +721,8 @@ fn tree_size(path: &Path) -> u64 {
         fs::read_dir(path).map_or(0, |entries| {
             entries
                 .flatten()
-                .map(|entry| tree_size(&entry.path()))
+                .take_while(|_| !cancel.load(Ordering::Relaxed))
+                .map(|entry| tree_size(&entry.path(), cancel))
                 .sum()
         })
     } else if metadata.is_symlink() {
