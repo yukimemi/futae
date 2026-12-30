@@ -8,7 +8,7 @@ The screen is two file lists and a log, in the tradition of あふｗ. The keys 
 
 - **Two lists, nothing else.** No parent column and no permanent preview: name, size and date get all the room.
 - **Careful with files.** Copies get their real name only once they are complete, existing files are never overwritten, and `u` undoes copies, moves, renames and trashing.
-- **A preview when you ask for it.** `w` shows the text, image or directory under the cursor in place of the other pane.
+- **A preview when you ask for it.** `w` shows the text, image or directory under the cursor in place of the other pane. The images next to it are read ahead.
 - **Explorer's icons**, including those of each program (Windows). Other systems get plain file and folder icons.
 - **Works in the background.** Copies and moves queue up with a progress bar while you keep browsing.
 - **Japanese search.** `/giji` finds `議事録.txt`, through Migemo.
