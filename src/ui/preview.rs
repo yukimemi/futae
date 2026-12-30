@@ -16,7 +16,7 @@ use crate::core::{
 /// Holding `j` would otherwise read every file on the way.
 const DELAY: Duration = Duration::from_millis(80);
 const SCROLL_ROWS: f32 = 3.;
-/// Decoded images take up to 16 MB each.
+/// Budget for cached images; the current preview can be larger.
 const KEPT_BYTES: usize = 128 * 1024 * 1024;
 /// How far from the cursor to look for the images to read ahead.
 const AHEAD_ROWS: usize = 16;
@@ -86,6 +86,8 @@ pub struct Preview {
     kept: VecDeque<Arc<Shown>>,
     /// The one image being read ahead. It is finished even if the cursor moves on.
     ahead: Option<(Entry, Task<()>)>,
+    /// Completed read-ahead entries for this target, even if they didn't stay cached.
+    attempted: Vec<Entry>,
     /// Where the cursor was, and whether it moved up to get there.
     cursor: usize,
     upwards: bool,
@@ -100,6 +102,7 @@ impl Preview {
             loading: None,
             kept: VecDeque::new(),
             ahead: None,
+            attempted: Vec::new(),
             cursor: 0,
             upwards: false,
         }
@@ -122,8 +125,12 @@ impl Preview {
 
     fn keep(&mut self, shown: Arc<Shown>) {
         self.kept.retain(|kept| kept.entry.path != shown.entry.path);
+        let bytes = shown.bytes();
+        if bytes > KEPT_BYTES {
+            return;
+        }
+        let mut bytes = bytes + self.kept.iter().map(|kept| kept.bytes()).sum::<usize>();
         self.kept.push_back(shown);
-        let mut bytes: usize = self.kept.iter().map(|kept| kept.bytes()).sum();
         while bytes > KEPT_BYTES
             && let Some(oldest) = self.kept.pop_front()
         {
@@ -184,6 +191,7 @@ impl Filer {
         preview.upwards = pane.cursor < preview.cursor;
         preview.cursor = pane.cursor;
         preview.target = current.cloned();
+        preview.attempted.clear();
         preview.loading = None;
         let Some(entry) = preview.target.clone() else {
             preview.clear(cx);
@@ -256,7 +264,7 @@ impl Filer {
 
     /// Reads the images next to the cursor, one at a time and only while it rests.
     fn read_ahead(&mut self, cx: &mut Context<Self>) {
-        let Some(preview) = &self.preview else {
+        let Some(preview) = &mut self.preview else {
             return;
         };
         let rests = match (&preview.shown, &preview.target) {
@@ -279,9 +287,18 @@ impl Filer {
         } else {
             after.chain(before).collect()
         };
+        preview
+            .attempted
+            .retain(|entry| wanted.iter().any(|wanted| is_unchanged(wanted, entry)));
         let Some(entry) = wanted
             .into_iter()
-            .find(|entry| preview.find(entry).is_none())
+            .find(|entry| {
+                preview.find(entry).is_none()
+                    && !preview
+                        .attempted
+                        .iter()
+                        .any(|done| is_unchanged(done, entry))
+            })
             .cloned()
         else {
             return;
@@ -301,9 +318,10 @@ impl Filer {
         let Some(preview) = &mut self.preview else {
             return;
         };
-        if let Some((_, task)) = preview.ahead.take() {
+        if let Some((entry, task)) = preview.ahead.take() {
             // This runs within it.
             task.detach();
+            preview.attempted.push(entry);
         }
         preview.keep(shown.clone());
         let awaited = preview.loading.is_none()

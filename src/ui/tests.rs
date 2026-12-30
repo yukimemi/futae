@@ -366,6 +366,35 @@ fn images_next_to_the_cursor_are_read_ahead(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn read_ahead_reaches_later_images_under_cache_pressure(cx: &mut TestAppContext) {
+    let svg = |width, height| {
+        format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}"><rect width="1" height="1"/></svg>"#
+        )
+    };
+    for (first, second) in [
+        ((3000, 3000), (8, 8)),
+        ((5000, 3000), (8, 8)),
+        ((2900, 2900), (2900, 2900)),
+    ] {
+        let f = fixture();
+        for (name, (width, height)) in [("0.svg", (8, 8)), ("2.svg", first), ("3.svg", second)] {
+            fs::write(f.left.join(name), svg(width, height)).unwrap();
+        }
+        fs::write(f.left.join("1.txt"), "selected").unwrap();
+
+        let (filer, mut cx) = open(&f, cx);
+        cx.simulate_keystrokes("g g j w");
+        cx.run_until_parked();
+        assert_eq!(preview(&filer, &cx).as_deref(), Some("selected"));
+
+        // The image above the cursor is read last and shows without a clock advance.
+        cx.simulate_keystrokes("k");
+        assert_eq!(preview(&filer, &cx).as_deref(), Some("(image 0.svg)"));
+    }
+}
+
+#[gpui::test]
 fn the_preview_empties_with_the_directory(cx: &mut TestAppContext) {
     let f = fixture();
     let (filer, mut cx) = open(&f, cx);
