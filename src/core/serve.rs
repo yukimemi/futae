@@ -38,6 +38,7 @@ struct Request {
 #[serde(tag = "method", rename_all = "snake_case")]
 enum Call {
     Hello,
+    /// A row's `path` is null when it isn't valid Unicode, since JSON can't carry it exactly.
     Tree {
         root: PathBuf,
         #[serde(default)]
@@ -118,38 +119,42 @@ pub fn run(config: Config, input: impl BufRead, output: impl Write + Send + 'sta
         }
     })?;
 
-    let mut reading = Vec::new();
-    for line in input.lines() {
-        let line = line?;
-        match serde_json::from_str::<Request>(&line) {
+    let mut input = input;
+    let mut line = Vec::new();
+    let read = loop {
+        line.clear();
+        match input.read_until(b'\n', &mut line) {
+            Ok(0) => break Ok(()),
+            Ok(_) => {}
+            Err(error) => break Err(error),
+        }
+        // Not UTF-8 is a bad request like any other.
+        match serde_json::from_slice::<Request>(&line) {
             // Reading directories can take long, and must not hold up a `cancel`.
             Ok(Request { id, call })
                 if matches!(call, Call::Tree { .. } | Call::Transfer { .. }) =>
             {
                 let server = server.clone();
-                reading.retain(|thread: &thread::JoinHandle<()>| !thread.is_finished());
-                reading.push(thread::spawn(move || server.answer(id, call)));
+                thread::spawn(move || server.answer(id, call));
             }
             Ok(Request { id, call }) => server.answer(id, call),
             Err(error) => {
-                let id = serde_json::from_str::<Value>(&line)
+                let id = serde_json::from_slice::<Value>(&line)
                     .ok()
                     .and_then(|request| request["id"].as_u64());
                 server.send(json!({ "id": id, "error": format!("bad request: {error}") }));
             }
         }
-    }
+    };
 
-    for thread in reading {
-        thread.join().ok();
-    }
+    // A directory still being read is not waited for: it may never return, and queues nothing now.
     // A cancelled copy still has to clean up after itself.
     if let Some(jobs) = lock(&server.state).jobs.take() {
         jobs.cancel_all();
     }
     worker.join().ok();
     reporter.join().ok();
-    Ok(())
+    Ok(read?)
 }
 
 impl<W: Write> Server<W> {
@@ -171,6 +176,9 @@ impl<W: Write> Server<W> {
         };
         // Held until the job is queued, so that the reply comes before anything about the job.
         let mut state = lock(&self.state);
+        if job.is_some() && state.jobs.is_none() {
+            return self.send(json!({ "id": id, "error": "shutting down" }));
+        }
         self.send(json!({ "id": id, "result": result }));
         if let (Some(job), Some(jobs)) = (job, &mut state.jobs) {
             jobs.push(job);
@@ -260,7 +268,7 @@ impl<W: Write> Server<W> {
             .map(|row| {
                 json!({
                     "name": &*row.entry.name,
-                    "path": row.entry.path.to_string_lossy(),
+                    "path": row.entry.path.to_str(),
                     "depth": row.depth,
                     "dir": row.entry.is_dir,
                     "open": row.open,
@@ -293,7 +301,7 @@ impl<W: Write> Server<W> {
                     "total": report.total,
                     "errors": report.errors,
                     "cancelled": report.cancelled,
-                    "focus": report.focus.map(|path| path.to_string_lossy().into_owned()),
+                    "focus": report.focus.as_deref().and_then(Path::to_str),
                 })
             }
         };
@@ -437,6 +445,14 @@ mod tests {
             let reply = client.call(method, params);
             assert!(reply["error"].is_string(), "{method}: {reply}");
         }
+        // Not UTF-8.
+        client
+            .input
+            .as_ref()
+            .unwrap()
+            .write_all(b"{\"id\":9,\xff}\n")
+            .unwrap();
+        assert!(client.next()["error"].is_string());
         assert_eq!(client.call("undo", json!({}))["result"]["queued"], false);
         client.stop();
     }
