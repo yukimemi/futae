@@ -22,6 +22,7 @@ pub struct Config {
     pub editor: Vec<String>,
     pub font_family: Option<String>,
     pub font_size: f32,
+    pub preview_font_family: Option<String>,
     pub bookmarks: BTreeMap<char, String>,
     pub keys: BTreeMap<String, String>,
 }
@@ -37,6 +38,7 @@ impl Default for Config {
             editor: Vec::new(),
             font_family: None,
             font_size: 14.,
+            preview_font_family: None,
             bookmarks: BTreeMap::new(),
             keys: BTreeMap::new(),
         }

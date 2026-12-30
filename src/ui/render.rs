@@ -450,7 +450,10 @@ impl Render for Filer {
         };
         let width = window.viewport_size().width / shown.len() as f32;
         let sides: Vec<_> = shown
-            .map(|side| self.render_side(side, width, cx))
+            .map(|side| match &self.preview {
+                Some(preview) if side != self.active => self.render_preview(preview, side),
+                _ => self.render_side(side, width, cx),
+            })
             .collect();
         div()
             .id("filer")

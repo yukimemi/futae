@@ -1,6 +1,7 @@
 //! The window: state and what the keys do. Drawing is in `render`.
 
 mod input;
+mod preview;
 mod render;
 #[cfg(windows)]
 mod shell_menu;
@@ -32,6 +33,7 @@ use crate::core::{
     search::{self, Search},
 };
 use input::{InputEvent, TextInput};
+use preview::Preview;
 
 const LOG_LINES: usize = 4;
 
@@ -129,6 +131,7 @@ pub struct Filer {
     sides: [Side; 2],
     active: usize,
     only: bool,
+    preview: Option<Preview>,
     options: ListOptions,
     config: Config,
     keymap: Keymap,
@@ -164,6 +167,7 @@ impl Filer {
             }
         })
         .detach();
+        cx.observe_self(Self::sync_preview).detach();
         let this = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
             this.update(cx, |this, cx| {
@@ -197,6 +201,7 @@ impl Filer {
             }),
             active: 0,
             only: false,
+            preview: None,
             options: ListOptions {
                 hidden: config.show_hidden,
                 sort: config.sort,
@@ -474,8 +479,14 @@ impl Filer {
                 }
                 self.reload(cx);
             }
-            Action::Only => self.only = true,
+            Action::Only => {
+                self.only = true;
+                self.close_preview(cx);
+            }
             Action::Split => self.only = false,
+            Action::Preview => self.toggle_preview(cx),
+            Action::PreviewDown => self.scroll_preview(times),
+            Action::PreviewUp => self.scroll_preview(-times),
             Action::Yank => self.fill_register(Mode::Copy, cx),
             Action::Cut => self.fill_register(Mode::Move, cx),
             Action::Paste => self.paste(cx),

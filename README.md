@@ -8,6 +8,7 @@ The screen is two file lists and a log, in the tradition of あふｗ. The keys 
 
 - **Two lists, nothing else.** No parent column and no permanent preview: name, size and date get all the room.
 - **Careful with files.** Copies get their real name only once they are complete, existing files are never overwritten, and `u` undoes copies, moves, renames and trashing.
+- **A preview when you ask for it.** `w` shows the text, image or directory under the cursor in place of the other pane.
 - **Works in the background.** Copies and moves queue up with a progress bar while you keep browsing.
 - **Japanese search.** `/giji` finds `議事録.txt`, through Migemo.
 - **Drag and drop** between the panes and to and from other programs.
@@ -44,6 +45,8 @@ Without directories futae opens the ones in the config, or the ones that were op
 | `h` `j` `k` `l` | Parent, down, up, enter or open |
 | `gg` `G` `5G` `3j` | First row, last row, row 5, three down |
 | `Tab` | Other pane |
+| `w` | Show or hide the preview |
+| `J` `K` | Scroll the preview |
 | `Space` `v` `Ctrl-a` | Mark, mark a range, mark everything |
 | `yy` `dd` `p` | Copy, cut, paste. Cut files stay where they are until pasted |
 | `gc` `gm` | Copy or move to the other pane |
@@ -63,6 +66,8 @@ Commands: `:cd DIR`, `:mkdir NAME`, `:sort name|ext|size|time` (with `!` reverse
 
 Dragging to the other pane copies; hold `Shift` when dropping to move. Dragging to other programs always offers a copy.
 
+The preview takes the place of the other pane, but `gc` and `gm` still go to that pane's directory. It reads UTF-8, UTF-16, Shift_JIS and EUC-JP text, and doesn't download files that are only online, as in OneDrive.
+
 Undoing a copy moves it to the trash. On macOS, files in the trash have to be put back with the Finder.
 
 ## Configure
@@ -78,6 +83,7 @@ confirm_trash = true
 editor = ["code"]      # without it, files open in their default program
 font_family = "Yu Gothic UI"
 font_size = 14
+preview_font_family = "BIZ UDGothic"
 
 [bookmarks]            # 'd goes to ~/dotfiles
 d = "~/dotfiles"
@@ -87,7 +93,7 @@ d = "~/dotfiles"
 "q" = "none"
 ```
 
-Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `create` `edit` `context-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
+Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `create` `edit` `context-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
 
 ## License
 

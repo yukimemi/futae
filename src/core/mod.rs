@@ -6,6 +6,7 @@ pub mod jobs;
 pub mod keymap;
 pub mod ops;
 pub mod pane;
+pub mod preview;
 pub mod search;
 pub mod trash;
 

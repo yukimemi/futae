@@ -184,6 +184,50 @@ fn files_dropped_from_the_os_are_copied_into_the_pane_under_the_pointer(cx: &mut
     assert!(outside.exists());
 }
 
+fn preview(filer: &Entity<Filer>, cx: &VisualTestContext) -> Option<String> {
+    filer.read_with(cx, |filer, _| filer.preview.as_ref()?.text())
+}
+
+#[gpui::test]
+fn the_preview_follows_the_cursor_and_the_active_pane(cx: &mut TestAppContext) {
+    let f = fixture();
+    fs::write(f.right.join("other.txt"), "other").unwrap();
+    let (filer, mut cx) = open(&f, cx);
+    let settle = |cx: &mut VisualTestContext| {
+        cx.advance_clock(std::time::Duration::from_secs(1));
+        cx.run_until_parked();
+    };
+    cx.simulate_keystrokes("w");
+    assert_eq!(preview(&filer, &cx).as_deref(), Some("a.txt"));
+    assert!(cx.debug_bounds("side-1").is_none(), "takes the other pane");
+    cx.simulate_keystrokes("shift-g");
+    settle(&mut cx);
+    assert_eq!(preview(&filer, &cx).as_deref(), Some("議事録.txt"));
+    // A file changed elsewhere is read again.
+    fs::write(f.left.join("議事録.txt"), "changed").unwrap();
+    cx.simulate_keystrokes("ctrl-l");
+    settle(&mut cx);
+    assert_eq!(preview(&filer, &cx).as_deref(), Some("changed"));
+    cx.simulate_keystrokes("tab");
+    settle(&mut cx);
+    assert_eq!(preview(&filer, &cx).as_deref(), Some("other"));
+    // Files still go to the directory behind the preview.
+    cx.simulate_keystrokes("g c");
+    assert!(f.left.join("other.txt").exists());
+    cx.simulate_keystrokes("w");
+    assert!(cx.debug_bounds("side-0").is_some());
+    assert_eq!(preview(&filer, &cx), None);
+}
+
+#[gpui::test]
+fn the_preview_empties_with_the_directory(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (filer, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("w tab");
+    cx.run_until_parked();
+    assert_eq!(preview(&filer, &cx), None);
+}
+
 fn drag_first_row_to_the_right(modifiers: Modifiers, cx: &mut VisualTestContext) {
     let from = cx.debug_bounds("side-0").unwrap().origin + point(px(60.), px(42.));
     let to = cx.debug_bounds("side-1").unwrap().center();

@@ -38,6 +38,9 @@ actions! {
     SwapPanes "swap-panes" ["<C-w>x"] "Swap the panes";
     Only "only" ["<C-w>o"] "Show only this pane";
     Split "split" ["<C-w>v"] "Show both panes";
+    Preview "preview" ["w"] "Show or hide the preview in place of the other pane";
+    PreviewDown "preview-down" ["J", "<C-e>"] "Scroll the preview down";
+    PreviewUp "preview-up" ["K", "<C-y>"] "Scroll the preview up";
     Mark "mark" ["<Space>"] "Mark and move down";
     MarkAll "mark-all" ["<C-a>"] "Mark everything";
     Visual "visual" ["v"] "Start or end a range";
