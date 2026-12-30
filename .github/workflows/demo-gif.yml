@@ -39,11 +39,13 @@ jobs:
       - name: Record and verify demo
         run: bash demo/regen.sh
       - uses: actions/upload-artifact@v7.0.2
-        # The GIF of a failed recording shows where it went wrong.
+        # demo.recording.gif is left only by a failed run and shows where it went wrong.
         if: always()
         with:
           name: demo-gif
-          path: demo/demo.gif
+          path: |
+            demo/demo.gif
+            demo/demo.recording.gif
           if-no-files-found: error
           retention-days: 14
 

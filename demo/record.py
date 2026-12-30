@@ -182,6 +182,8 @@ def verify(path):
 
 def main():
     binary, output = Path(sys.argv[1]).resolve(), Path(sys.argv[2]).resolve()
+    # Replaces the output only once verified, so a failed run keeps the last good GIF.
+    recording = output.with_name(f"{output.stem}.recording{output.suffix}")
     work, home = WORK, WORK / "home"
     work.mkdir()
     try:
@@ -220,14 +222,15 @@ def main():
                 recorder.stop()
                 # Also after a failure, to show what went wrong.
                 output.parent.mkdir(parents=True, exist_ok=True)
-                recorder.write(output)
+                recorder.write(recording)
         finally:
             for process in (app, manager):
                 process.terminate()
                 process.wait(timeout=10)
     finally:
         shutil.rmtree(work)
-    verify(output)
+    verify(recording)
+    os.replace(recording, output)
 
 
 if __name__ == "__main__":
