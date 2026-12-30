@@ -88,6 +88,9 @@ pub struct Report {
     pub errors: Vec<String>,
     pub cancelled: bool,
     pub undo: Option<Undo>,
+    /// Old and new paths in the order things were moved. Swapped names go through temporary ones,
+    /// so only all of them together say where something is now.
+    pub moved: Vec<Rename>,
     /// The file to put the cursor on.
     pub focus: Option<PathBuf>,
 }
@@ -167,6 +170,14 @@ impl Job {
             }),
             Job::Undo(undo) => return run.undo(undo),
         }
+        run.report.moved = run
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::MoveBack { from, to } => Some((to.clone(), from.clone())),
+                _ => None,
+            })
+            .collect();
         if !run.steps.is_empty() {
             run.report.undo = Some(Undo {
                 label: run.report.label.clone(),
@@ -215,6 +226,21 @@ impl Run<'_> {
 
     fn rename_all(&mut self, renames: &[Rename]) {
         self.report.total = renames.len();
+        // What is in a directory comes before the directory, whose old path is gone afterwards.
+        let depth = |(from, _): &Rename| from.components().count();
+        let mut renames = renames.to_vec();
+        renames.sort_by_key(|rename| std::cmp::Reverse(depth(rename)));
+        for level in renames.chunk_by(|a, b| depth(a) == depth(b)) {
+            // Only at the last level no directory above is still renamed.
+            let below = self.report.focus.take();
+            self.rename_level(level);
+            if self.report.focus.is_none() {
+                self.report.focus = below;
+            }
+        }
+    }
+
+    fn rename_level(&mut self, renames: &[Rename]) {
         let (waiting, free): (Vec<_>, Vec<_>) = renames
             .iter()
             .partition(|rename| waits_for_another(renames, rename));
@@ -293,8 +319,9 @@ impl Run<'_> {
             match result {
                 Ok(()) => {
                     self.report.done += 1;
-                    if let Step::MoveBack { to, .. } = &step {
+                    if let Step::MoveBack { from, to } = &step {
                         self.report.focus = Some(to.clone());
+                        self.report.moved.push((from.clone(), to.clone()));
                     }
                 }
                 Err(error) => {
@@ -938,6 +965,52 @@ mod tests {
         assert_eq!(contents(), expected.map(|(n, c)| (n.into(), c.into())));
         assert!(run(Job::Undo(report.undo.unwrap())).errors.is_empty());
         assert_eq!(contents(), before);
+    }
+
+    #[test]
+    fn a_directory_and_what_is_in_it_are_renamed_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        for name in ["a", "b"] {
+            fs::create_dir(path(name)).unwrap();
+            fs::write(path(name).join("x"), name).unwrap();
+            fs::write(path(name).join("y"), "").unwrap();
+        }
+        let renames = [
+            ("a", "b"),
+            ("a/x", "a/y"),
+            ("a/y", "a/x"),
+            ("b", "a"),
+            ("b/x", "b/z"),
+        ];
+        let renames = renames.map(|(from, to)| (path(from), path(to))).to_vec();
+        let report = run(Job::RenameAll(renames));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.done, 5);
+        assert!(report.focus.unwrap().exists());
+        assert_eq!(fs::read_to_string(path("b/y")).unwrap(), "a");
+        assert_eq!(fs::read_to_string(path("a/z")).unwrap(), "b");
+        // Following the moves leads from the old path to the new one, and back after an undo.
+        let follow = |moved: &[Rename], mut path: PathBuf| {
+            for (from, to) in moved {
+                if let Ok(rest) = path.strip_prefix(from) {
+                    path = to.join(rest);
+                }
+            }
+            path
+        };
+        assert_eq!(
+            follow(&report.moved, path("a").join("x")),
+            path("b").join("y")
+        );
+        let report = run(Job::Undo(report.undo.unwrap()));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(
+            follow(&report.moved, path("b").join("y")),
+            path("a").join("x")
+        );
+        assert_eq!(fs::read_to_string(path("a/x")).unwrap(), "a");
+        assert_eq!(fs::read_to_string(path("b/x")).unwrap(), "b");
     }
 
     #[test]

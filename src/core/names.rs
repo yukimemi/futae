@@ -47,6 +47,12 @@ pub fn plan(paths: &[PathBuf], edited: &str) -> Result<Vec<Rename>, String> {
     while lines.len() > paths.len() && lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
     }
+    plan_names(paths, &lines)
+}
+
+/// As `plan`, with the new names of the files in the same order. A directory and what is in it can
+/// be renamed together; all new paths are still in the old directories then.
+pub fn plan_names(paths: &[PathBuf], lines: &[impl AsRef<str>]) -> Result<Vec<Rename>, String> {
     if lines.len() != paths.len() {
         return Err(format!(
             "nothing renamed: {} lines for {} files; keep one line per file",
@@ -57,6 +63,7 @@ pub fn plan(paths: &[PathBuf], edited: &str) -> Result<Vec<Rename>, String> {
     let mut renames = Vec::new();
     let mut taken = HashSet::new();
     for (path, line) in paths.iter().zip(lines) {
+        let line = line.as_ref();
         let to = if line == name(path) {
             path.clone()
         } else {

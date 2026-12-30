@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use super::{
     config::Config,
     jobs::{Event, Queue},
+    names,
     ops::{self, Conflict, Job, Mode, Undo},
     pane::ListOptions,
     tree,
@@ -57,6 +58,11 @@ enum Call {
         from: PathBuf,
         name: String,
     },
+    /// All in one job, and one `undo`. Names can be swapped, and a directory renamed together
+    /// with what is in it. `from` is always the path before any of the renames.
+    RenameAll {
+        renames: Vec<NewName>,
+    },
     Trash {
         paths: Vec<PathBuf>,
     },
@@ -69,6 +75,12 @@ enum Call {
     },
     Undo,
     Cancel,
+}
+
+#[derive(Deserialize)]
+struct NewName {
+    from: PathBuf,
+    name: String,
 }
 
 enum Answer {
@@ -158,6 +170,11 @@ pub fn run(config: Config, input: impl BufRead, output: impl Write + Send + 'sta
     Ok(read?)
 }
 
+/// Also turns the `/` that editors use on Windows into `\\`.
+fn absolute(path: &Path) -> PathBuf {
+    std::path::absolute(path).unwrap_or_else(|_| path.into())
+}
+
 impl<W: Write> Server<W> {
     fn send(&self, message: Value) {
         let mut output = lock(&self.output);
@@ -212,6 +229,17 @@ impl<W: Write> Server<W> {
                 Some(job) => job,
                 None => return Ok(Answer::Value(json!({ "queued": false }))),
             },
+            Call::RenameAll { renames } => {
+                let (paths, names): (Vec<_>, Vec<_>) = renames
+                    .into_iter()
+                    .map(|rename| (absolute(&rename.from), rename.name))
+                    .unzip();
+                let renames = names::plan_names(&paths, &names).map_err(anyhow::Error::msg)?;
+                if renames.is_empty() {
+                    return Ok(Answer::Value(json!({ "queued": false })));
+                }
+                Job::RenameAll(renames)
+            }
             Call::Trash { paths } => Job::Trash(paths),
             Call::Transfer {
                 mode,
@@ -252,8 +280,6 @@ impl<W: Write> Server<W> {
         reveal: Option<&Path>,
         hidden: bool,
     ) -> Result<Value> {
-        // Also turns the `/` that editors use on Windows into `\\`.
-        let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.into());
         let root = absolute(root);
         let open: HashSet<PathBuf> = open.iter().map(|path| absolute(path)).collect();
         let reveal = reveal.map(absolute);
@@ -294,6 +320,11 @@ impl<W: Write> Server<W> {
                     jobs.finished();
                 }
                 state.undo.extend(report.undo);
+                let moved: Vec<_> = report
+                    .moved
+                    .iter()
+                    .filter_map(|(from, to)| Some([from.to_str()?, to.to_str()?]))
+                    .collect();
                 json!({
                     "event": "finished",
                     "request": state.requests.pop_front(),
@@ -302,6 +333,7 @@ impl<W: Write> Server<W> {
                     "total": report.total,
                     "errors": report.errors,
                     "cancelled": report.cancelled,
+                    "moved": moved,
                     "focus": report.focus.as_deref().and_then(Path::to_str),
                 })
             }
@@ -375,6 +407,11 @@ mod tests {
         }
     }
 
+    fn undone(moved: &Value) -> Value {
+        let moved = moved.as_array().unwrap().iter().rev();
+        moved.map(|pair| json!([pair[1], pair[0]])).collect()
+    }
+
     #[test]
     fn a_client_can_browse_and_change_files() {
         let temp = tempfile::tempdir().unwrap();
@@ -416,6 +453,21 @@ mod tests {
         client.finished();
         assert!(root.join("new").is_dir());
 
+        let all = json!([
+            { "from": slashes(root.join("sub")), "name": "new" },
+            { "from": slashes(root.join("new")), "name": "sub" },
+            { "from": slashes(root.join("sub/資料")), "name": "子" },
+        ]);
+        client.call("rename_all", json!({ "renames": all }));
+        let finished = client.finished();
+        assert_eq!(finished["errors"], json!([]));
+        assert_eq!(finished["done"], 3);
+        assert!(finished["moved"].is_array());
+        assert!(root.join("new/子/議事録.txt").exists());
+        client.call("undo", json!({}));
+        assert_eq!(client.finished()["moved"], undone(&finished["moved"]));
+        assert!(root.join("sub/資料/議事録.txt").exists());
+
         // A taken name is reported, and nothing is copied until the client has decided.
         fs::write(root.join("new/議事録.txt"), "old").unwrap();
         let copy = json!({ "mode": "copy", "sources": [file], "dest": root.join("new") });
@@ -441,6 +493,13 @@ mod tests {
             (
                 "rename",
                 json!({ "from": temp.path().join("a"), "name": ".." }),
+            ),
+            (
+                "rename_all",
+                json!({ "renames": [
+                    { "from": temp.path().join("a"), "name": "x" },
+                    { "from": temp.path().join("b"), "name": "x" },
+                ] }),
             ),
         ] {
             let reply = client.call(method, params);

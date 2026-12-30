@@ -150,7 +150,7 @@ Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` 
 {"id": 2, "method": "rename", "from": "/home/me/src/a.txt", "name": "b.txt"}
 ```
 
-Each request gets a reply with its `id` and a `result` or an `error`. File operations are queued, and a `finished` event with their `request` says how they went. The methods are described in [serve.rs](src/core/serve.rs).
+Each request gets a reply with its `id` and a `result` or an `error`. File operations are queued, and a `finished` event with their `request` says how they went, and what was moved where. The methods are described in [serve.rs](src/core/serve.rs).
 
 ## License
 
