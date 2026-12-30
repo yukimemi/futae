@@ -1,0 +1,164 @@
+//! `config.toml`, and the directories remembered between runs.
+
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+
+use super::{expand_path, keymap::Keymap, pane::SortKey};
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub left: Option<String>,
+    pub right: Option<String>,
+    pub show_hidden: bool,
+    pub sort: SortKey,
+    pub confirm_trash: bool,
+    pub editor: Vec<String>,
+    pub font_family: Option<String>,
+    pub font_size: f32,
+    pub bookmarks: BTreeMap<char, String>,
+    pub keys: BTreeMap<String, String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            left: None,
+            right: None,
+            show_hidden: false,
+            sort: SortKey::Name,
+            confirm_trash: true,
+            editor: Vec::new(),
+            font_family: None,
+            font_size: 14.,
+            bookmarks: BTreeMap::new(),
+            keys: BTreeMap::new(),
+        }
+    }
+}
+
+impl Config {
+    /// Reads `explicit`, or every config file in the default directory.
+    pub fn load(explicit: Option<&Path>) -> Result<Self> {
+        if let Some(path) = explicit {
+            return Self::read(&[path.to_path_buf()])
+                .with_context(|| format!("loading {}", path.display()));
+        }
+        let Some(dir) = dirs::config_dir()
+            .map(|dir| dir.join("futae"))
+            .filter(|dir| dir.is_dir())
+        else {
+            return Ok(Self::default());
+        };
+        let files = teravars::discover_config_files(&dir)
+            .with_context(|| format!("looking for config files in {}", dir.display()))?;
+        Self::read(&files).with_context(|| format!("loading config from {}", dir.display()))
+    }
+
+    fn read(files: &[PathBuf]) -> Result<Self> {
+        if files.is_empty() {
+            return Ok(Self::default());
+        }
+        let mut engine = teravars::Engine::default();
+        let mut table =
+            teravars::load_merged(files, &mut engine, &teravars::system_context())?.config;
+        table.remove("vars");
+        let config: Self = toml::Value::Table(table).try_into()?;
+        ensure!(
+            (6. ..=72.).contains(&config.font_size),
+            "font_size must be between 6 and 72"
+        );
+        // Reported while loading, not on the first key press.
+        config.keymap()?;
+        Ok(config)
+    }
+
+    pub fn keymap(&self) -> Result<Keymap> {
+        let home = std::env::home_dir().unwrap_or_default();
+        let bookmarks = self
+            .bookmarks
+            .iter()
+            .map(|(&key, path)| (key, expand_path(path, &home)))
+            .collect();
+        Keymap::new(&self.keys, &bookmarks)
+    }
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct State {
+    pub left: Option<PathBuf>,
+    pub right: Option<PathBuf>,
+}
+
+impl State {
+    fn path() -> Option<PathBuf> {
+        Some(dirs::data_local_dir()?.join("futae").join("state.toml"))
+    }
+
+    /// A missing or damaged state only costs the remembered directories.
+    pub fn load() -> Self {
+        let text = Self::path().and_then(|path| fs::read_to_string(path).ok());
+        text.and_then(|text| toml::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let path = Self::path().context("no data directory")?;
+        fs::create_dir_all(path.parent().context("no data directory")?)?;
+        fs::write(&path, toml::to_string(self)?)
+            .with_context(|| format!("writing {}", path.display()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(text: &str) -> Result<Config> {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("config.toml");
+        fs::write(&file, text).unwrap();
+        Config::load(Some(&file))
+    }
+
+    #[test]
+    fn reads_a_config_and_reports_mistakes() {
+        let config = read(
+            "sort = 'time'\neditor = ['todoke']\n[bookmarks]\nd = '~/dotfiles'\n[keys]\n'<C-g>' = 'trash'\n",
+        )
+        .unwrap();
+        assert_eq!(
+            (config.sort, config.editor.len(), config.confirm_trash),
+            (SortKey::Time, 1, true)
+        );
+        for text in [
+            "colour = 1",
+            "font_size = 0",
+            "[keys]\nx = 'nope'",
+            "[bookmarks]\nab = '/'",
+        ] {
+            assert!(read(text).is_err(), "{text}");
+        }
+    }
+
+    /// The example in the README has to load.
+    #[test]
+    fn readme_example_is_valid() {
+        let readme = include_str!("../../README.md");
+        let example = readme
+            .split("```toml\n")
+            .nth(1)
+            .unwrap()
+            .split("```")
+            .next()
+            .unwrap();
+        read(example).unwrap();
+    }
+}

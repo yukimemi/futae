@@ -1,0 +1,58 @@
+[package]
+name = "futae"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+description = "Keyboard-driven two-pane file manager with vim keys"
+license = "MIT"
+repository = "https://github.com/yukimemi/futae"
+readme = "README.md"
+# crates.io rejects git dependencies. Lift this once a gpui release has file drag-out on Windows.
+publish = false
+
+[dependencies]
+anyhow = "1.0.105"
+async-channel = "2"
+clap = { version = "4.6.10", features = ["derive"] }
+dirs = "6"
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37" }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37", features = ["font-kit", "wayland", "x11"] }
+jiff = "1"
+kiri-migemo = "0.13.1"
+natord = "1.0.9"
+pollster = "1"
+regex = "1.13.2"
+renamore = "0.3.2"
+serde = { version = "1.0.230", features = ["derive"] }
+teravars = { version = "0.14.0", features = ["merge"] }
+toml = "1.2.3"
+# Upstream is unmaintained and 5.4.2 is its last release. Only src/core/trash.rs uses it.
+trash = "=5.4.2"
+unicode-segmentation = "1.13.3"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = [
+  "Win32_Foundation",
+  "Win32_Graphics_Gdi",
+  "Win32_Storage_FileSystem",
+  "Win32_System_Com",
+  "Win32_System_Console",
+  "Win32_System_LibraryLoader",
+  "Win32_System_Ole",
+  "Win32_System_Registry",
+  "Win32_UI_Shell",
+  "Win32_UI_Shell_Common",
+  "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37", features = ["test-support"] }
+tempfile = "3.27"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+lto = "thin"
+strip = true

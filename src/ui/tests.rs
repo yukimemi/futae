@@ -1,0 +1,218 @@
+use std::fs;
+
+use gpui::{
+    Entity, ExternalPaths, FileDropEvent, Modifiers, MouseButton, TestAppContext,
+    VisualTestContext, point, px,
+};
+
+use super::*;
+
+struct Fixture {
+    root: tempfile::TempDir,
+    left: PathBuf,
+    right: PathBuf,
+}
+
+fn fixture() -> Fixture {
+    let root = tempfile::tempdir().unwrap();
+    let (left, right) = (root.path().join("left"), root.path().join("right"));
+    for dir in [&left, &right] {
+        fs::create_dir(dir).unwrap();
+    }
+    for name in ["a.txt", "b.txt", "議事録.txt"] {
+        fs::write(left.join(name), name).unwrap();
+    }
+    Fixture { root, left, right }
+}
+
+fn open(f: &Fixture, cx: &mut TestAppContext) -> (Entity<Filer>, VisualTestContext) {
+    cx.executor().allow_parking();
+    let (config, dirs) = (Config::default(), [f.left.clone(), f.right.clone()]);
+    let keymap = config.keymap().unwrap();
+    let (filer, cx) =
+        cx.add_window_view(|window, cx| Filer::new(dirs, config, keymap, None, window, cx));
+    cx.run_until_parked();
+    (filer, cx)
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn current(filer: &Entity<Filer>, cx: &VisualTestContext) -> String {
+    filer.read_with(cx, |filer, _| {
+        filer.sides[filer.active]
+            .pane
+            .current()
+            .unwrap()
+            .name
+            .to_string()
+    })
+}
+
+#[gpui::test]
+fn marked_files_go_to_the_other_pane_and_undo_brings_moves_back(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (_, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("space space g m");
+    assert_eq!(names(&f.right), ["a.txt", "b.txt"]);
+    assert_eq!(names(&f.left), ["議事録.txt"]);
+    cx.simulate_keystrokes("u");
+    assert_eq!(names(&f.left), ["a.txt", "b.txt", "議事録.txt"]);
+    assert!(names(&f.right).is_empty());
+}
+
+#[gpui::test]
+fn cut_moves_only_when_pasted(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (_, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("v j d");
+    assert_eq!(names(&f.left).len(), 3);
+    cx.simulate_keystrokes("tab p");
+    assert_eq!(names(&f.right), ["a.txt", "b.txt"]);
+    assert_eq!(names(&f.left), ["議事録.txt"]);
+}
+
+#[gpui::test]
+fn taken_names_are_asked_about_before_anything_is_copied(cx: &mut TestAppContext) {
+    let f = fixture();
+    fs::write(f.right.join("a.txt"), "old").unwrap();
+    let (_, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("ctrl-a g c");
+    assert_eq!(names(&f.right), ["a.txt"], "waits for the answer");
+    // Keys that are no answer do nothing, including ones that are commands otherwise.
+    cx.simulate_keystrokes("q b");
+    assert_eq!(
+        names(&f.right),
+        ["a (1).txt", "a.txt", "b.txt", "議事録.txt"]
+    );
+    assert_eq!(fs::read_to_string(f.right.join("a.txt")).unwrap(), "old");
+}
+
+#[gpui::test]
+fn renaming_edits_the_name_before_the_extension(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (filer, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("c w");
+    cx.simulate_input("のコピー");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(names(&f.left), ["aのコピー.txt", "b.txt", "議事録.txt"]);
+    assert_eq!(current(&filer, &cx), "aのコピー.txt");
+    // The keys work again after the prompt.
+    cx.simulate_keystrokes("j");
+    assert_eq!(current(&filer, &cx), "b.txt");
+}
+
+#[gpui::test]
+fn creating_with_a_trailing_slash_makes_a_directory(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (filer, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("a");
+    cx.simulate_input("new/");
+    cx.simulate_keystrokes("enter");
+    assert!(f.left.join("new").is_dir());
+    assert_eq!(current(&filer, &cx), "new");
+    cx.simulate_keystrokes("u");
+    assert!(!f.left.join("new").exists());
+    cx.simulate_keystrokes("a");
+    cx.simulate_input("../escape");
+    cx.simulate_keystrokes("enter");
+    assert!(!f.root.path().join("escape").exists());
+}
+
+#[gpui::test]
+fn searching_moves_as_you_type_and_escape_goes_back(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (filer, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("j /");
+    cx.simulate_input("giji");
+    assert_eq!(current(&filer, &cx), "議事録.txt");
+    cx.simulate_keystrokes("escape");
+    assert_eq!(current(&filer, &cx), "b.txt");
+    cx.simulate_keystrokes("/");
+    cx.simulate_input("txt");
+    cx.simulate_keystrokes("enter n");
+    assert_eq!(current(&filer, &cx), "議事録.txt");
+}
+
+#[gpui::test]
+fn leaving_a_directory_puts_the_cursor_on_it(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (filer, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("tab h");
+    assert_eq!(current(&filer, &cx), "right");
+}
+
+#[gpui::test]
+fn a_directory_deleted_elsewhere_falls_back_to_its_parent(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (filer, mut cx) = open(&f, cx);
+    fs::remove_dir(&f.right).unwrap();
+    cx.simulate_keystrokes("ctrl-l");
+    filer.read_with(&cx, |filer, _| {
+        assert_eq!(filer.sides[1].pane.dir, f.root.path())
+    });
+}
+
+#[gpui::test]
+fn trashing_asks_first(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (_, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("shift-d n");
+    assert_eq!(names(&f.left).len(), 3);
+}
+
+#[gpui::test]
+fn files_dropped_from_the_os_are_copied_into_the_pane_under_the_pointer(cx: &mut TestAppContext) {
+    let f = fixture();
+    let outside = f.root.path().join("外から.txt");
+    fs::write(&outside, "x").unwrap();
+    let (_, mut cx) = open(&f, cx);
+    let position = cx.debug_bounds("side-1").unwrap().center();
+    cx.simulate_event(FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths([outside.clone()].into_iter().collect()),
+    });
+    cx.simulate_event(FileDropEvent::Pending { position });
+    cx.simulate_event(FileDropEvent::Submit { position });
+    assert_eq!(names(&f.right), ["外から.txt"]);
+    assert!(outside.exists());
+}
+
+fn drag_first_row_to_the_right(modifiers: Modifiers, cx: &mut VisualTestContext) {
+    let from = cx.debug_bounds("side-0").unwrap().origin + point(px(60.), px(42.));
+    let to = cx.debug_bounds("side-1").unwrap().center();
+    cx.simulate_mouse_down(from, MouseButton::Left, modifiers);
+    cx.simulate_mouse_move(from + point(px(20.), px(0.)), MouseButton::Left, modifiers);
+    cx.simulate_mouse_move(to, MouseButton::Left, modifiers);
+    cx.simulate_mouse_up(to, MouseButton::Left, modifiers);
+}
+
+#[gpui::test]
+fn dragging_copies_every_marked_file(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (_, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("space space");
+    drag_first_row_to_the_right(Modifiers::default(), &mut cx);
+    assert_eq!(names(&f.right), ["a.txt", "b.txt"]);
+    assert_eq!(names(&f.left).len(), 3);
+}
+
+#[gpui::test]
+fn dragging_with_shift_moves(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (_, mut cx) = open(&f, cx);
+    let shift = Modifiers {
+        shift: true,
+        ..Default::default()
+    };
+    cx.simulate_modifiers_change(shift);
+    drag_first_row_to_the_right(shift, &mut cx);
+    assert_eq!(names(&f.right), ["a.txt"]);
+    assert_eq!(names(&f.left), ["b.txt", "議事録.txt"]);
+}

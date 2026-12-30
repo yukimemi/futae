@@ -1,0 +1,919 @@
+//! The window: state and what the keys do. Drawing is in `render`.
+
+mod input;
+mod render;
+#[cfg(windows)]
+mod shell_menu;
+#[cfg(test)]
+mod tests;
+mod theme;
+
+use std::{
+    collections::HashSet,
+    io,
+    path::{Path, PathBuf},
+    process::Command,
+};
+
+use async_channel::Receiver;
+use gpui::{
+    Context, Entity, FocusHandle, KeyDownEvent, ScrollStrategy, SharedString, Subscription, Task,
+    UniformListScrollHandle, Window, prelude::*,
+};
+
+use crate::core::{
+    config::{Config, State},
+    ex::{self, Ex},
+    expand_path, items,
+    jobs::{Event, Queue},
+    keymap::{Action, Binding, Keymap, token},
+    ops::{self, Conflict, Job, Mode, Report, Undo},
+    pane::{Entry, ListOptions, Pane, list},
+    search::{self, Search},
+};
+use input::{InputEvent, TextInput};
+
+const LOG_LINES: usize = 4;
+
+struct Side {
+    pane: Pane,
+    scroll: UniformListScrollHandle,
+    /// Replacing it drops a listing that is no longer wanted.
+    loading: Option<Task<()>>,
+    /// The directory changed while it was being read.
+    stale: bool,
+}
+
+/// What `p` pastes.
+struct Register {
+    mode: Mode,
+    paths: HashSet<PathBuf>,
+}
+
+enum Prompt {
+    Text {
+        kind: TextPrompt,
+        input: Entity<TextInput>,
+        _events: Subscription,
+    },
+    Confirm(Confirm),
+}
+
+enum TextPrompt {
+    /// Where the cursor goes back to on Escape.
+    Search {
+        side: usize,
+        origin: usize,
+    },
+    Command,
+    Rename(PathBuf),
+    Create(PathBuf),
+}
+
+impl TextPrompt {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Search { .. } => "/",
+            Self::Command => ":",
+            Self::Rename(_) => "rename: ",
+            Self::Create(_) => "create (end with / for a directory): ",
+        }
+    }
+}
+
+enum Confirm {
+    Trash(Vec<PathBuf>),
+    Delete(Vec<PathBuf>),
+    Conflict {
+        mode: Mode,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        conflicts: Vec<String>,
+    },
+}
+
+impl Confirm {
+    fn message(&self) -> String {
+        match self {
+            Self::Trash(paths) => {
+                format!("Move {} to the trash?  [y] yes  [n] no", items(paths.len()))
+            }
+            Self::Delete(paths) => format!(
+                "Delete {} for good? This can't be undone.  [y] yes  [n] no",
+                items(paths.len())
+            ),
+            Self::Conflict { conflicts, .. } => {
+                let more = if conflicts.len() > 1 {
+                    format!(" and {} more", conflicts.len() - 1)
+                } else {
+                    String::new()
+                };
+                format!(
+                    "{}{more} already exist{}.  [s] skip  [r] replace (old to trash)  [b] keep both  [Esc] cancel",
+                    conflicts[0],
+                    if conflicts.len() == 1 { "s" } else { "" },
+                )
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Level {
+    Info,
+    Success,
+    Error,
+}
+
+pub struct Filer {
+    sides: [Side; 2],
+    active: usize,
+    only: bool,
+    options: ListOptions,
+    config: Config,
+    keymap: Keymap,
+    register: Option<Register>,
+    search: Option<Search>,
+    prompt: Option<Prompt>,
+    help: bool,
+    log: Vec<(Level, SharedString)>,
+    jobs: Queue,
+    undo: Vec<Undo>,
+    quitting: bool,
+    focus: FocusHandle,
+    #[cfg(windows)]
+    shell_menu: Option<shell_menu::ShellMenu>,
+}
+
+impl Filer {
+    pub fn new(
+        dirs: [PathBuf; 2],
+        config: Config,
+        keymap: Keymap,
+        warning: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+        // Other programs, and commands picked from the Explorer menu, change files while they
+        // have the focus.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() {
+                this.reload(cx);
+            }
+        })
+        .detach();
+        let this = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            this.update(cx, |this, cx| {
+                this.quit(false, cx);
+                false
+            })
+            .unwrap_or(true)
+        });
+
+        let (jobs, worker, events) = Queue::new();
+        if cx.is_test() {
+            cx.background_executor().spawn(worker.run()).detach();
+        } else {
+            // Its own thread: copying blocks for long, and the trash needs a COM apartment.
+            std::thread::Builder::new()
+                .name("jobs".into())
+                .spawn(move || pollster::block_on(worker.run()))
+                .expect("failed to start the worker thread");
+        }
+        Self::listen(events, cx);
+        cx.background_executor()
+            .spawn(async { search::preload() })
+            .detach();
+
+        let mut this = Self {
+            sides: dirs.map(|dir| Side {
+                pane: Pane::new(dir),
+                scroll: UniformListScrollHandle::new(),
+                loading: None,
+                stale: false,
+            }),
+            active: 0,
+            only: false,
+            options: ListOptions {
+                hidden: config.show_hidden,
+                sort: config.sort,
+                reverse: false,
+            },
+            config,
+            keymap,
+            register: None,
+            search: None,
+            prompt: None,
+            help: false,
+            log: Vec::new(),
+            jobs,
+            undo: Vec::new(),
+            quitting: false,
+            focus,
+            #[cfg(windows)]
+            shell_menu: if cx.is_test() {
+                None
+            } else {
+                shell_menu::ShellMenu::start()
+            },
+        };
+        if let Some(warning) = warning {
+            this.log(Level::Error, warning, cx);
+        }
+        this.reload(cx);
+        this
+    }
+
+    fn listen(events: Receiver<Event>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while let Ok(event) = events.recv().await {
+                let handled = this.update(cx, |this, cx| match event {
+                    Event::Progress(progress) => {
+                        this.jobs.progress = progress;
+                        cx.notify();
+                    }
+                    Event::Finished(report) => this.job_finished(report, cx),
+                });
+                if handled.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn job_finished(&mut self, report: Report, cx: &mut Context<Self>) {
+        self.jobs.finished();
+        // The last lines are the ones that stay visible, so the summary goes last.
+        for error in &report.errors {
+            self.log(Level::Error, error.clone(), cx);
+        }
+        let level = if report.errors.is_empty() && !report.cancelled {
+            Level::Success
+        } else {
+            Level::Error
+        };
+        let state = if report.cancelled { "cancelled, " } else { "" };
+        self.log(
+            level,
+            format!(
+                "{}  ({state}{}/{} done)",
+                report.label, report.done, report.total
+            ),
+            cx,
+        );
+        self.undo.extend(report.undo);
+        if self.quitting && self.jobs.waiting.is_empty() {
+            cx.quit();
+            return;
+        }
+        let focus = report
+            .focus
+            .filter(|path| path.parent() == Some(&*self.sides[self.active].pane.dir));
+        for side in 0..2 {
+            let name = focus
+                .as_ref()
+                .filter(|_| side == self.active)
+                .and_then(|path| path.file_name());
+            match name {
+                Some(name) => {
+                    let name = name.to_string_lossy().into_owned();
+                    self.load(side, self.sides[side].pane.dir.clone(), Some(name), cx);
+                }
+                None => self.reload_side(side, cx),
+            }
+        }
+    }
+
+    fn log(&mut self, level: Level, line: impl Into<SharedString>, cx: &mut Context<Self>) {
+        self.log.push((level, line.into()));
+        let excess = self.log.len().saturating_sub(LOG_LINES);
+        self.log.drain(..excess);
+        cx.notify();
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        for side in 0..2 {
+            self.reload_side(side, cx);
+        }
+    }
+
+    fn reload_side(&mut self, side: usize, cx: &mut Context<Self>) {
+        // A navigation already under way must not be replaced by a reload of the old place.
+        if self.sides[side].loading.is_some() {
+            self.sides[side].stale = true;
+        } else {
+            self.load(side, self.sides[side].pane.dir.clone(), None, cx);
+        }
+    }
+
+    fn load(&mut self, side: usize, dir: PathBuf, focus: Option<String>, cx: &mut Context<Self>) {
+        let options = self.options;
+        let listing = cx.background_executor().spawn({
+            let dir = dir.clone();
+            async move { list(&dir, options) }
+        });
+        self.sides[side].stale = false;
+        self.sides[side].loading = Some(cx.spawn(async move |this, cx| {
+            let result = listing.await;
+            this.update(cx, |this, cx| this.loaded(side, dir, focus, result, cx))
+                .ok();
+        }));
+    }
+
+    fn loaded(
+        &mut self,
+        side: usize,
+        dir: PathBuf,
+        focus: Option<String>,
+        result: io::Result<Vec<Entry>>,
+        cx: &mut Context<Self>,
+    ) {
+        let this = &mut self.sides[side];
+        this.loading = None;
+        match result {
+            Ok(entries) => {
+                let before = (this.pane.dir.clone(), this.pane.cursor);
+                this.pane.set_listing(dir, entries, focus.as_deref());
+                if before != (this.pane.dir.clone(), this.pane.cursor) || focus.is_some() {
+                    self.reveal_cursor(side);
+                }
+            }
+            Err(error) => {
+                self.log(Level::Error, format!("{}: {error}", dir.display()), cx);
+                // The directory shown is gone: fall back to what is left of the path.
+                if error.kind() == io::ErrorKind::NotFound
+                    && dir == self.sides[side].pane.dir
+                    && let Some(parent) = dir.parent()
+                {
+                    self.load(side, parent.to_path_buf(), None, cx);
+                    return;
+                }
+            }
+        }
+        if self.sides[side].stale {
+            self.reload_side(side, cx);
+        }
+        cx.notify();
+    }
+
+    fn reveal_cursor(&self, side: usize) {
+        let side = &self.sides[side];
+        side.scroll
+            .scroll_to_item(side.pane.cursor, ScrollStrategy::Nearest);
+    }
+
+    fn rows_per_page(&self) -> isize {
+        let height = self.sides[self.active]
+            .scroll
+            .0
+            .borrow()
+            .base_handle
+            .bounds()
+            .size
+            .height;
+        ((height / render::row_height(&self.config)) as isize).max(1)
+    }
+
+    fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // A text prompt has the focus. Its keys only bubble through here.
+        if let Some(Prompt::Text { .. }) = self.prompt {
+            return;
+        }
+        let keystroke = &event.keystroke;
+        let modifiers = keystroke.modifiers;
+        if modifiers.platform {
+            return;
+        }
+        let key = token(
+            &keystroke.key,
+            keystroke.key_char.as_deref(),
+            modifiers.control,
+            modifiers.alt,
+            modifiers.shift,
+        );
+        let Some(key) = key else { return };
+        cx.stop_propagation();
+        cx.notify();
+
+        if let Some(Prompt::Confirm(_)) = self.prompt {
+            self.answer(&key, cx);
+            return;
+        }
+        if self.help {
+            self.help = !matches!(&*key, "?" | "q" | "<Esc>");
+            return;
+        }
+        let visual = self.sides[self.active].pane.visual_anchor.is_some();
+        match self.keymap.feed(key, visual) {
+            Some((Binding::Action(action), count)) => self.run(action, count, window, cx),
+            Some((Binding::Goto(dir), _)) => self.load(self.active, dir, None, cx),
+            None => {}
+        }
+    }
+
+    fn run(
+        &mut self,
+        action: Action,
+        count: Option<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.active;
+        let page = self.rows_per_page();
+        let times = isize::try_from(count.unwrap_or(1)).unwrap_or(isize::MAX);
+        let pane = &mut self.sides[active].pane;
+        match action {
+            Action::Down => pane.move_by(times),
+            Action::Up => pane.move_by(-times),
+            Action::HalfPageDown => pane.move_by(times.saturating_mul((page / 2).max(1))),
+            Action::HalfPageUp => pane.move_by(-times.saturating_mul((page / 2).max(1))),
+            Action::PageDown => pane.move_by(times.saturating_mul(page)),
+            Action::PageUp => pane.move_by(-times.saturating_mul(page)),
+            Action::Top => pane.move_to(count.map_or(0, |row| row - 1)),
+            Action::Bottom => pane.move_to(count.map_or(usize::MAX, |row| row - 1)),
+            Action::Mark => pane.toggle_mark(),
+            Action::MarkAll => pane.mark_all(),
+            Action::Visual => pane.toggle_visual(),
+            Action::Escape => pane.escape(),
+            Action::Parent => {
+                if let Some(parent) = pane.dir.parent().map(Path::to_path_buf) {
+                    let name = pane
+                        .dir
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned());
+                    self.load(active, parent, name, cx);
+                }
+            }
+            Action::Enter => {
+                if let Some(entry) = pane.current() {
+                    let path = entry.path.clone();
+                    if entry.is_dir {
+                        self.load(active, path, None, cx);
+                    } else {
+                        cx.open_with_system(&path);
+                    }
+                }
+            }
+            Action::SwitchPane => self.active = 1 - active,
+            Action::SyncOther => {
+                let (dir, name) = (
+                    pane.dir.clone(),
+                    pane.current().map(|entry| entry.name.to_string()),
+                );
+                self.load(1 - active, dir, name, cx);
+            }
+            Action::SwapPanes => {
+                // Listings under way know their side by index, so they have to start over.
+                self.sides.swap(0, 1);
+                for side in &mut self.sides {
+                    side.loading = None;
+                }
+                self.reload(cx);
+            }
+            Action::Only => self.only = true,
+            Action::Split => self.only = false,
+            Action::Yank => self.fill_register(Mode::Copy, cx),
+            Action::Cut => self.fill_register(Mode::Move, cx),
+            Action::Paste => self.paste(cx),
+            Action::CopyToOther => self.send_to_other(Mode::Copy, cx),
+            Action::MoveToOther => self.send_to_other(Mode::Move, cx),
+            Action::Trash => {
+                let paths = self.take_targets();
+                if paths.is_empty() {
+                } else if self.config.confirm_trash {
+                    self.prompt = Some(Prompt::Confirm(Confirm::Trash(paths)));
+                } else {
+                    self.jobs.push(Job::Trash(paths));
+                }
+            }
+            Action::Undo => match self.undo.pop() {
+                Some(undo) => self.jobs.push(Job::Undo(undo)),
+                None => self.log(Level::Info, "nothing to undo", cx),
+            },
+            Action::Rename => {
+                if let Some(entry) = pane.current() {
+                    let (path, name) = (entry.path.clone(), entry.name.to_string());
+                    let cursor = if entry.is_dir {
+                        None
+                    } else {
+                        name.rfind('.').filter(|&dot| dot > 0)
+                    };
+                    let cursor = cursor.unwrap_or(name.len());
+                    self.open_prompt(TextPrompt::Rename(path), name, cursor, window, cx);
+                }
+            }
+            Action::Create => {
+                let dir = pane.dir.clone();
+                self.open_prompt(TextPrompt::Create(dir), String::new(), 0, window, cx);
+            }
+            Action::Edit => self.edit(cx),
+            Action::ContextMenu => self.context_menu(false, false, window, cx),
+            Action::Search => {
+                let origin = pane.cursor;
+                self.open_prompt(
+                    TextPrompt::Search {
+                        side: active,
+                        origin,
+                    },
+                    String::new(),
+                    0,
+                    window,
+                    cx,
+                );
+            }
+            Action::SearchNext => self.search_from(1, false, cx),
+            Action::SearchPrevious => self.search_from(1, true, cx),
+            Action::CommandLine => {
+                self.open_prompt(TextPrompt::Command, String::new(), 0, window, cx)
+            }
+            Action::ToggleHidden => {
+                self.options.hidden = !self.options.hidden;
+                self.reload(cx);
+            }
+            Action::Reload => self.reload(cx),
+            Action::CancelJob => {
+                if !self.jobs.cancel_current() {
+                    self.log(Level::Info, "nothing to cancel", cx);
+                }
+            }
+            Action::Help => self.help = true,
+            Action::Quit => self.quit(false, cx),
+        }
+        self.reveal_cursor(active);
+    }
+
+    /// The paths an operation acts on. Starting one ends the selection.
+    fn take_targets(&mut self) -> Vec<PathBuf> {
+        let pane = &mut self.sides[self.active].pane;
+        let paths = pane
+            .targets()
+            .into_iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        pane.clear_selection();
+        paths
+    }
+
+    fn fill_register(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        let paths: HashSet<_> = self.take_targets().into_iter().collect();
+        if paths.is_empty() {
+            return;
+        }
+        let verb = if mode == Mode::Copy { "yanked" } else { "cut" };
+        self.log(
+            Level::Info,
+            format!("{verb} {}; p pastes", items(paths.len())),
+            cx,
+        );
+        self.register = Some(Register { mode, paths });
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(register) = &self.register else {
+            self.log(Level::Info, "nothing to paste; yy copies and dd cuts", cx);
+            return;
+        };
+        let mode = register.mode;
+        let mut sources: Vec<_> = register.paths.iter().cloned().collect();
+        sources.sort();
+        if mode == Mode::Move {
+            self.register = None;
+        }
+        self.transfer(mode, sources, self.sides[self.active].pane.dir.clone(), cx);
+    }
+
+    fn send_to_other(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        let sources = self.take_targets();
+        self.transfer(
+            mode,
+            sources,
+            self.sides[1 - self.active].pane.dir.clone(),
+            cx,
+        );
+    }
+
+    /// Starts copying or moving, after asking about names that are taken.
+    fn transfer(
+        &mut self,
+        mode: Mode,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        if sources.is_empty() {
+            return;
+        }
+        let check = cx.background_executor().spawn(async move {
+            let conflicts: Vec<String> = sources
+                .iter()
+                .filter_map(|source| {
+                    let name = source.file_name()?;
+                    let taken = ops::exists(&dest.join(name)) && !ops::is_in(source, &dest);
+                    taken.then(|| name.to_string_lossy().into_owned())
+                })
+                .collect();
+            (sources, dest, conflicts)
+        });
+        cx.spawn(async move |this, cx| {
+            let (sources, dest, conflicts) = check.await;
+            this.update(cx, |this, cx| {
+                if conflicts.is_empty() {
+                    this.jobs.push(Job::Transfer {
+                        mode,
+                        sources,
+                        dest,
+                        conflict: Conflict::Skip,
+                    });
+                } else if this.prompt.is_some() {
+                    this.log(
+                        Level::Error,
+                        "not started: some names are taken and another question is open",
+                        cx,
+                    );
+                } else {
+                    this.prompt = Some(Prompt::Confirm(Confirm::Conflict {
+                        mode,
+                        sources,
+                        dest,
+                        conflicts,
+                    }));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn answer(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some(Prompt::Confirm(confirm)) = self.prompt.take() else {
+            return;
+        };
+        let job = match (confirm, key) {
+            (_, "<Esc>" | "n" | "<C-c>") => None,
+            (Confirm::Trash(paths), "y") => Some(Job::Trash(paths)),
+            (Confirm::Delete(paths), "y") => Some(Job::Delete(paths)),
+            (
+                Confirm::Conflict {
+                    mode,
+                    sources,
+                    dest,
+                    ..
+                },
+                "s" | "r" | "b",
+            ) => {
+                let conflict = match key {
+                    "s" => Conflict::Skip,
+                    "r" => Conflict::Replace,
+                    _ => Conflict::KeepBoth,
+                };
+                Some(Job::Transfer {
+                    mode,
+                    sources,
+                    dest,
+                    conflict,
+                })
+            }
+            (confirm, _) => {
+                self.prompt = Some(Prompt::Confirm(confirm));
+                return;
+            }
+        };
+        match job {
+            Some(job) => self.jobs.push(job),
+            None => self.log(Level::Info, "cancelled", cx),
+        }
+    }
+
+    fn open_prompt(
+        &mut self,
+        kind: TextPrompt,
+        text: String,
+        cursor: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let input = cx.new(|cx| TextInput::new(text, cursor, cx));
+        window.focus(&input.read(cx).focus.clone(), cx);
+        let events = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+            let text = input.read(cx).text();
+            match event {
+                InputEvent::Changed => this.prompt_changed(&text, cx),
+                InputEvent::Submitted => this.prompt_closed(Some(&text), window, cx),
+                InputEvent::Cancelled => this.prompt_closed(None, window, cx),
+            }
+        });
+        self.prompt = Some(Prompt::Text {
+            kind,
+            input,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn prompt_changed(&mut self, text: &str, cx: &mut Context<Self>) {
+        if let Some(Prompt::Text {
+            kind: TextPrompt::Search { side, origin },
+            ..
+        }) = &self.prompt
+        {
+            let (side, origin) = (*side, *origin);
+            self.search = Search::new(text);
+            self.sides[side].pane.move_to(origin);
+            self.search_from(0, false, cx);
+            self.reveal_cursor(side);
+        }
+    }
+
+    fn prompt_closed(&mut self, text: Option<&str>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(Prompt::Text { kind, .. }) = self.prompt.take() else {
+            return;
+        };
+        window.focus(&self.focus, cx);
+        cx.notify();
+        match (kind, text) {
+            (TextPrompt::Search { side, origin }, None) => {
+                self.search = None;
+                self.sides[side].pane.move_to(origin);
+                self.reveal_cursor(side);
+            }
+            (_, None) => {}
+            (TextPrompt::Search { .. }, Some(_)) => {}
+            (TextPrompt::Command, Some(line)) => self.command(line, cx),
+            (TextPrompt::Rename(from), Some(name)) => {
+                let to = from.with_file_name(name);
+                match ops::check_name(name) {
+                    Err(error) => self.log(Level::Error, format!("{name:?}: {error}"), cx),
+                    Ok(()) if to != from => self.jobs.push(Job::Rename { from, to }),
+                    Ok(()) => {}
+                }
+            }
+            (TextPrompt::Create(dir), Some(typed)) => self.create(&dir, typed, false, cx),
+        }
+    }
+
+    fn create(&mut self, parent: &Path, typed: &str, dir: bool, cx: &mut Context<Self>) {
+        let name = typed.trim_end_matches(['/', '\\']);
+        match ops::check_name(name) {
+            Ok(()) => self.jobs.push(Job::Create {
+                path: parent.join(name),
+                dir: dir || name != typed,
+            }),
+            Err(error) => self.log(Level::Error, format!("{typed:?}: {error}"), cx),
+        }
+    }
+
+    fn command(&mut self, line: &str, cx: &mut Context<Self>) {
+        if line.trim().is_empty() {
+            return;
+        }
+        let dir = self.sides[self.active].pane.dir.clone();
+        match ex::parse(line) {
+            Ok(Ex::Cd(path)) => self.load(self.active, expand_path(&path, &dir), None, cx),
+            Ok(Ex::Mkdir(name)) => self.create(&dir, &name, true, cx),
+            Ok(Ex::Sort { key, reverse }) => {
+                (self.options.sort, self.options.reverse) = (key, reverse);
+                self.reload(cx);
+            }
+            Ok(Ex::Delete) => {
+                let paths = self.take_targets();
+                if !paths.is_empty() {
+                    self.prompt = Some(Prompt::Confirm(Confirm::Delete(paths)));
+                }
+            }
+            Ok(Ex::Quit { force }) => self.quit(force, cx),
+            Err(message) => self.log(Level::Error, message, cx),
+        }
+    }
+
+    fn search_from(&mut self, offset: usize, reverse: bool, cx: &mut Context<Self>) {
+        let Some(search) = &self.search else { return };
+        let pane = &mut self.sides[self.active].pane;
+        let len = pane.entries.len();
+        if len == 0 {
+            return;
+        }
+        let start = if reverse {
+            pane.cursor + len - offset
+        } else {
+            pane.cursor + offset
+        } % len;
+        match search.find(|ix| &pane.entries[ix].name, len, start, reverse) {
+            Some(ix) => pane.move_to(ix),
+            None if offset > 0 => self.log(Level::Info, "no match", cx),
+            None => {}
+        }
+    }
+
+    fn edit(&mut self, cx: &mut Context<Self>) {
+        let paths: Vec<_> = self.sides[self.active]
+            .pane
+            .targets()
+            .into_iter()
+            .map(|entry| entry.path.clone())
+            .collect();
+        let Some((program, arguments)) = self.config.editor.split_first() else {
+            for path in &paths {
+                cx.open_with_system(path);
+            }
+            return;
+        };
+        let mut command = Command::new(program);
+        command
+            .args(arguments)
+            .args(&paths)
+            .current_dir(&self.sides[self.active].pane.dir);
+        match command.spawn() {
+            // Waited for, or it would stay around as a zombie on Unix.
+            Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+            Err(error) => self.log(Level::Error, format!("{program}: {error}"), cx),
+        }
+    }
+
+    fn context_menu(
+        &mut self,
+        at_mouse: bool,
+        extended: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        #[cfg(windows)]
+        if let Some(menu) = &self.shell_menu
+            && let Some(hwnd) = shell_menu::hwnd(window)
+        {
+            let side = &self.sides[self.active];
+            let targets = if at_mouse {
+                side.pane.targets_at(side.pane.cursor)
+            } else {
+                side.pane.targets()
+            };
+            let paths: Vec<_> = targets
+                .into_iter()
+                .map(|entry| entry.path.clone())
+                .collect();
+            if !paths.is_empty() {
+                let at = (!at_mouse).then(|| {
+                    let state = side.scroll.0.borrow();
+                    let bounds = state.base_handle.bounds();
+                    let row = render::row_height(&self.config) * (side.pane.cursor + 1) as f32;
+                    let y = bounds.top() + state.base_handle.offset().y + row;
+                    shell_menu::to_screen(
+                        hwnd,
+                        bounds.left() + gpui::px(24.),
+                        y,
+                        window.scale_factor(),
+                    )
+                });
+                menu.show(shell_menu::Request {
+                    paths,
+                    at,
+                    extended,
+                    return_to: hwnd,
+                });
+            }
+            return;
+        }
+        let _ = (at_mouse, extended, window);
+        self.log(
+            Level::Info,
+            "the context menu is only available on Windows",
+            cx,
+        );
+    }
+
+    fn select_row(&mut self, side: usize, ix: usize, cx: &mut Context<Self>) {
+        self.active = side;
+        self.sides[side].pane.move_to(ix);
+        cx.notify();
+    }
+
+    fn quit(&mut self, force: bool, cx: &mut Context<Self>) {
+        let state = State {
+            left: Some(self.sides[0].pane.dir.clone()),
+            right: Some(self.sides[1].pane.dir.clone()),
+        };
+        if !cx.is_test()
+            && let Err(error) = state.save()
+        {
+            eprintln!("futae: {error:#}");
+        }
+        if self.jobs.waiting.is_empty() {
+            cx.quit();
+        } else if force {
+            // Quits once the running job has cleaned up after itself.
+            self.quitting = true;
+            self.jobs.cancel_all();
+            self.log(Level::Info, "cancelling, then quitting", cx);
+        } else {
+            self.log(
+                Level::Error,
+                "a file operation is running; :q! cancels it and quits",
+                cx,
+            );
+        }
+    }
+}

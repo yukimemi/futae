@@ -1,0 +1,883 @@
+//! File operations and their undo.
+//!
+//! Rules everything here keeps:
+//! - An existing file is never overwritten. Replacing one moves it to the trash first.
+//! - A copy is written under a temporary name and only gets its real name once it is complete.
+//! - Undoing a copy trashes it; nothing is deleted for good unless the job says so.
+//! - Links are never followed when deleting.
+
+use std::{
+    fs, io,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
+};
+
+use super::{
+    items,
+    trash::{self, Trashed},
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Mode {
+    Copy,
+    Move,
+}
+
+/// What to do when the destination already has a file of that name.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Conflict {
+    Skip,
+    Replace,
+    KeepBoth,
+}
+
+#[derive(Debug)]
+pub enum Job {
+    Transfer {
+        mode: Mode,
+        sources: Vec<PathBuf>,
+        dest: PathBuf,
+        conflict: Conflict,
+    },
+    Trash(Vec<PathBuf>),
+    /// For good.
+    Delete(Vec<PathBuf>),
+    Rename {
+        from: PathBuf,
+        to: PathBuf,
+    },
+    Create {
+        path: PathBuf,
+        dir: bool,
+    },
+    Undo(Undo),
+}
+
+#[derive(Debug)]
+pub struct Undo {
+    label: String,
+    steps: Vec<Step>,
+}
+
+#[derive(Debug)]
+enum Step {
+    Trash(PathBuf),
+    MoveBack { from: PathBuf, to: PathBuf },
+    Restore(Trashed),
+    RemoveEmptyDir(PathBuf),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Progress {
+    pub done: u64,
+    pub total: u64,
+    pub current: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Report {
+    pub label: String,
+    pub done: usize,
+    pub total: usize,
+    pub errors: Vec<String>,
+    pub cancelled: bool,
+    pub undo: Option<Undo>,
+    /// The file to put the cursor on.
+    pub focus: Option<PathBuf>,
+}
+
+impl Job {
+    pub fn label(&self) -> String {
+        match self {
+            Job::Transfer {
+                mode,
+                sources,
+                dest,
+                ..
+            } => {
+                let verb = if *mode == Mode::Copy { "copy" } else { "move" };
+                format!("{verb} {} → {}", items(sources.len()), dest.display())
+            }
+            Job::Trash(paths) => format!("trash {}", items(paths.len())),
+            Job::Delete(paths) => format!("delete {}", items(paths.len())),
+            Job::Rename { from, to } => format!("rename {} → {}", file_name(from), file_name(to)),
+            Job::Create { path, .. } => format!("create {}", file_name(path)),
+            Job::Undo(undo) => format!("undo: {}", undo.label),
+        }
+    }
+
+    pub fn run(self, cancel: &AtomicBool, emit: &mut dyn FnMut(&Progress)) -> Report {
+        let mut run = Run {
+            cancel,
+            emit,
+            progress: Progress::default(),
+            steps: Vec::new(),
+            report: Report {
+                label: self.label(),
+                ..Default::default()
+            },
+        };
+        match self {
+            Job::Transfer {
+                mode,
+                sources,
+                dest,
+                conflict,
+            } => {
+                if mode == Mode::Copy {
+                    run.progress.total = sources.iter().map(|source| tree_size(source)).sum();
+                }
+                run.each(sources, |run, source| {
+                    run.transfer(source, &dest, mode, conflict)
+                });
+            }
+            Job::Trash(paths) => run.each(paths, |run, path| {
+                run.steps.push(Step::Restore(trash::delete(path)?));
+                Ok(())
+            }),
+            Job::Delete(paths) => run.each(paths, |_, path| remove(path)),
+            Job::Rename { from, to } => run.each(vec![from], |run, from| {
+                rename_new(from, &to)?;
+                run.report.focus = Some(to.clone());
+                run.steps.push(Step::MoveBack {
+                    from: to.clone(),
+                    to: from.to_path_buf(),
+                });
+                Ok(())
+            }),
+            Job::Create { path, dir } => run.each(vec![path], |run, path| {
+                if dir {
+                    fs::create_dir(path)?;
+                    run.steps.push(Step::RemoveEmptyDir(path.to_path_buf()));
+                } else {
+                    fs::File::create_new(path)?;
+                    run.steps.push(Step::Trash(path.to_path_buf()));
+                }
+                run.report.focus = Some(path.to_path_buf());
+                Ok(())
+            }),
+            Job::Undo(undo) => return run.undo(undo),
+        }
+        if !run.steps.is_empty() {
+            run.report.undo = Some(Undo {
+                label: run.report.label.clone(),
+                steps: run.steps,
+            });
+        }
+        run.report
+    }
+}
+
+struct Run<'a> {
+    cancel: &'a AtomicBool,
+    emit: &'a mut dyn FnMut(&Progress),
+    progress: Progress,
+    steps: Vec<Step>,
+    report: Report,
+}
+
+impl Run<'_> {
+    fn each(
+        &mut self,
+        paths: Vec<PathBuf>,
+        mut action: impl FnMut(&mut Self, &Path) -> io::Result<()>,
+    ) {
+        self.report.total = paths.len();
+        for path in paths {
+            if self.cancel.load(Ordering::Relaxed) {
+                self.report.cancelled = true;
+                break;
+            }
+            self.progress.current = file_name(&path);
+            (self.emit)(&self.progress);
+            match action(self, &path) {
+                Ok(()) => self.report.done += 1,
+                Err(error) if is_cancelled(&error) => {
+                    self.report.cancelled = true;
+                    break;
+                }
+                Err(error) => self
+                    .report
+                    .errors
+                    .push(format!("{}: {error}", path.display())),
+            }
+        }
+    }
+
+    /// Latest step first. Steps that fail stay undoable.
+    fn undo(mut self, undo: Undo) -> Report {
+        self.report.total = undo.steps.len();
+        let mut left = Vec::new();
+        for step in undo.steps.into_iter().rev() {
+            if self.cancel.load(Ordering::Relaxed) {
+                self.report.cancelled = true;
+            }
+            if self.report.cancelled {
+                left.push(step);
+                continue;
+            }
+            let (path, result) = match &step {
+                Step::Trash(path) => (path, trash::delete(path).map(drop)),
+                Step::MoveBack { from, to } => (from, self.move_new(from, to)),
+                Step::Restore(item) => (&item.original, trash::restore(item)),
+                Step::RemoveEmptyDir(path) => (path, fs::remove_dir(path)),
+            };
+            match result {
+                Ok(()) => {
+                    self.report.done += 1;
+                    if let Step::MoveBack { to, .. } = &step {
+                        self.report.focus = Some(to.clone());
+                    }
+                }
+                Err(error) => {
+                    if is_cancelled(&error) {
+                        self.report.cancelled = true;
+                    } else {
+                        self.report
+                            .errors
+                            .push(format!("{}: {error}", path.display()));
+                    }
+                    left.push(step);
+                }
+            }
+        }
+        left.reverse();
+        if !left.is_empty() {
+            self.report.undo = Some(Undo {
+                label: undo.label,
+                steps: left,
+            });
+        }
+        self.report
+    }
+
+    fn transfer(
+        &mut self,
+        source: &Path,
+        dest: &Path,
+        mode: Mode,
+        conflict: Conflict,
+    ) -> io::Result<()> {
+        let name = source
+            .file_name()
+            .ok_or_else(|| invalid("this can't be copied or moved"))?;
+        let mut target = dest.join(name);
+        let mut replace = false;
+        if is_in(source, dest) {
+            if mode == Mode::Move {
+                return Err(invalid("already in this directory"));
+            }
+            target = free_name(&target);
+        } else if exists(&target) {
+            match conflict {
+                Conflict::Skip => return Err(io::ErrorKind::AlreadyExists.into()),
+                Conflict::KeepBoth => target = free_name(&target),
+                Conflict::Replace => replace = true,
+            }
+        }
+        if contains(source, dest) {
+            return Err(invalid("the destination is inside the source"));
+        }
+        // A directory that holds the source can't be replaced by it.
+        if replace && contains(&target, source) {
+            return Err(invalid(
+                "the source is inside the directory it would replace",
+            ));
+        }
+
+        match mode {
+            Mode::Copy => {
+                let partial = self.copy_partial(source, dest)?;
+                self.place(&partial, &target, replace)?;
+                self.steps.push(Step::Trash(target.clone()));
+            }
+            Mode::Move => {
+                if replace {
+                    // Off this file system the replaced file must stay until the copy is complete.
+                    match self.set_aside(&target, |target| rename_new(source, target)) {
+                        Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                            self.move_by_copy(source, &target, true)?;
+                        }
+                        other => other?,
+                    }
+                } else {
+                    self.move_new(source, &target)?;
+                }
+                self.steps.push(Step::MoveBack {
+                    from: target.clone(),
+                    to: source.to_path_buf(),
+                });
+            }
+        }
+        self.report.focus = Some(target);
+        Ok(())
+    }
+
+    fn move_new(&mut self, source: &Path, target: &Path) -> io::Result<()> {
+        match rename_new(source, target) {
+            Err(error) if error.kind() == io::ErrorKind::CrossesDevices => {
+                self.move_by_copy(source, target, false)
+            }
+            other => other,
+        }
+    }
+
+    fn move_by_copy(&mut self, source: &Path, target: &Path, replace: bool) -> io::Result<()> {
+        self.progress.total += tree_size(source);
+        let dest = target
+            .parent()
+            .ok_or_else(|| invalid("no parent directory"))?;
+        let partial = self.copy_partial(source, dest)?;
+        self.place(&partial, target, replace)?;
+        remove(source).map_err(|error| {
+            self.steps.push(Step::Trash(target.to_path_buf()));
+            io::Error::other(format!(
+                "copied, but the original could not be removed: {error}"
+            ))
+        })
+    }
+
+    /// Copies `source` to a temporary name in `dest`, or leaves nothing behind.
+    fn copy_partial(&mut self, source: &Path, dest: &Path) -> io::Result<PathBuf> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let number = NEXT.fetch_add(1, Ordering::Relaxed);
+        let partial = dest.join(format!(".futae-{}-{number}.partial", std::process::id()));
+        // Without this check a failure would clean up a file that isn't ours.
+        if exists(&partial) {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("{} is in the way", partial.display()),
+            ));
+        }
+        self.copy_tree(source, &partial)
+            .map_err(|error| clean_up(&partial, error))?;
+        Ok(partial)
+    }
+
+    fn place(&mut self, partial: &Path, target: &Path, replace: bool) -> io::Result<()> {
+        let result = if replace {
+            self.set_aside(target, |target| rename_new(partial, target))
+        } else {
+            rename_new(partial, target)
+        };
+        result.map_err(|error| clean_up(partial, error))
+    }
+
+    /// Trashes `target`, then runs `fill` to put something in its place. Brings it back on failure.
+    fn set_aside(
+        &mut self,
+        target: &Path,
+        fill: impl FnOnce(&Path) -> io::Result<()>,
+    ) -> io::Result<()> {
+        let trashed = trash::delete(target).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("the existing file can't go to the trash: {error}"),
+            )
+        })?;
+        if let Err(error) = fill(target) {
+            return Err(match trash::restore(&trashed) {
+                Ok(()) => error,
+                Err(restore) => io::Error::other(format!(
+                    "{error}; the replaced file is still in the trash: {restore}"
+                )),
+            });
+        }
+        self.steps.push(Step::Restore(trashed));
+        Ok(())
+    }
+
+    fn copy_tree(&mut self, source: &Path, target: &Path) -> io::Result<()> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(cancelled());
+        }
+        let metadata = fs::symlink_metadata(source)?;
+        if metadata.is_symlink() {
+            return copy_link(source, target);
+        }
+        if metadata.is_dir() {
+            fs::create_dir(target)?;
+            for entry in fs::read_dir(source)? {
+                let entry = entry?;
+                self.copy_tree(&entry.path(), &target.join(entry.file_name()))?;
+            }
+            return Ok(());
+        }
+        self.progress.current = file_name(source);
+        let start = self.progress.done;
+        self.copy_file(source, target)?;
+        self.progress.done = start + metadata.len();
+        (self.emit)(&self.progress);
+        Ok(())
+    }
+
+    /// `CopyFileExW` keeps timestamps, attributes and alternate streams.
+    #[cfg(windows)]
+    fn copy_file(&mut self, source: &Path, target: &Path) -> io::Result<()> {
+        use windows::{
+            Win32::{
+                Foundation::HANDLE,
+                Storage::FileSystem::{
+                    COPY_FILE_FAIL_IF_EXISTS, COPYPROGRESSROUTINE_PROGRESS, CopyFileExW,
+                    LPPROGRESS_ROUTINE_CALLBACK_REASON, PROGRESS_CANCEL, PROGRESS_CONTINUE,
+                },
+            },
+            core::HSTRING,
+        };
+
+        struct State<'a, 'b> {
+            run: &'a mut Run<'b>,
+            start: u64,
+        }
+
+        unsafe extern "system" fn on_progress(
+            _total: i64,
+            transferred: i64,
+            _stream_size: i64,
+            _stream_transferred: i64,
+            _stream: u32,
+            _reason: LPPROGRESS_ROUTINE_CALLBACK_REASON,
+            _source: HANDLE,
+            _target: HANDLE,
+            data: *const core::ffi::c_void,
+        ) -> COPYPROGRESSROUTINE_PROGRESS {
+            // SAFETY: `data` is the `State` below, which outlives the `CopyFileExW` call and is
+            // only reached through this pointer while it runs.
+            let state = unsafe { &mut *(data as *mut State) };
+            if state.run.cancel.load(Ordering::Relaxed) {
+                return PROGRESS_CANCEL;
+            }
+            state.run.progress.done = state.start + transferred as u64;
+            (state.run.emit)(&state.run.progress);
+            PROGRESS_CONTINUE
+        }
+
+        let start = self.progress.done;
+        let mut state = State { run: self, start };
+        // SAFETY: the strings and `state` outlive the call.
+        let result = unsafe {
+            CopyFileExW(
+                &HSTRING::from(extended(source).as_path()),
+                &HSTRING::from(extended(target).as_path()),
+                Some(on_progress),
+                Some(&raw mut state as *const _),
+                None,
+                COPY_FILE_FAIL_IF_EXISTS,
+            )
+        };
+        result.map_err(|error| {
+            if self.cancel.load(Ordering::Relaxed) {
+                cancelled()
+            } else {
+                // The low word of a Win32 HRESULT is the error code `io::Error` understands.
+                io::Error::from_raw_os_error(error.code().0 & 0xFFFF)
+            }
+        })
+    }
+
+    /// Clones when the file system can, but reports progress once per file.
+    #[cfg(target_os = "macos")]
+    fn copy_file(&mut self, source: &Path, target: &Path) -> io::Result<()> {
+        fs::copy(source, target).map(drop)
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn copy_file(&mut self, source: &Path, target: &Path) -> io::Result<()> {
+        use std::io::{Read, Write};
+        let mut reader = fs::File::open(source)?;
+        let metadata = reader.metadata()?;
+        if !metadata.is_file() {
+            return Err(invalid("not a regular file"));
+        }
+        let mut writer = fs::File::create_new(target)?;
+        let mut buffer = vec![0; 1 << 20];
+        loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err(cancelled());
+            }
+            let read = reader.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            writer.write_all(&buffer[..read])?;
+            self.progress.done += read as u64;
+            (self.emit)(&self.progress);
+        }
+        writer.set_permissions(metadata.permissions())?;
+        writer.set_modified(metadata.modified()?)
+    }
+}
+
+#[cfg(unix)]
+fn copy_link(source: &Path, target: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(fs::read_link(source)?, target)
+}
+
+#[cfg(windows)]
+fn copy_link(source: &Path, target: &Path) -> io::Result<()> {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+    let link = fs::read_link(source)?;
+    // Junctions come back as symbolic links. Both need Developer Mode or administrator rights.
+    if source.is_dir() {
+        symlink_dir(link, target)
+    } else {
+        symlink_file(link, target)
+    }
+}
+
+/// Renames without ever overwriting.
+fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    let (from, to) = (extended(from), extended(to));
+    match renamore::rename_exclusive(&from, &to) {
+        // Some file systems have no atomic form of this.
+        Err(error) if error.kind() == io::ErrorKind::Unsupported => {
+            renamore::rename_exclusive_fallback(&from, &to).map(drop)
+        }
+        other => other,
+    }
+}
+
+/// The form of a path that Windows calls accept beyond 260 characters.
+#[cfg(windows)]
+fn extended(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut text = absolute.into_os_string();
+    let shown = text.to_string_lossy();
+    if shown.starts_with(r"\\?\") || shown.starts_with(r"\\.\") {
+        return text.into();
+    }
+    if shown.starts_with(r"\\") {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        let share: Vec<u16> = text.encode_wide().skip(2).collect();
+        let mut path = std::ffi::OsString::from(r"\\?\UNC\");
+        path.push(std::ffi::OsString::from_wide(&share));
+        return path.into();
+    }
+    let mut path = std::ffi::OsString::from(r"\\?\");
+    path.push(std::mem::take(&mut text));
+    path.into()
+}
+
+#[cfg(not(windows))]
+fn extended(path: &Path) -> PathBuf {
+    path.to_path_buf()
+}
+
+fn remove(path: &Path) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if metadata.is_dir() {
+        // Doesn't follow links inside.
+        return fs::remove_dir_all(path);
+    }
+    match fs::remove_file(path) {
+        // On Windows a link to a directory is removed as a directory.
+        Err(_) if cfg!(windows) && metadata.is_symlink() => fs::remove_dir(path),
+        other => other,
+    }
+}
+
+fn clean_up(partial: &Path, error: io::Error) -> io::Error {
+    if exists(partial)
+        && let Err(left) = remove(partial)
+    {
+        return io::Error::other(format!(
+            "{error}; {} is left over: {left}",
+            partial.display()
+        ));
+    }
+    error
+}
+
+pub fn exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+/// Whether `source` sits directly in `dir`, however either is spelled.
+pub fn is_in(source: &Path, dir: &Path) -> bool {
+    match (source.parent().map(Path::canonicalize), dir.canonicalize()) {
+        (Some(Ok(parent)), Ok(dir)) => parent == dir,
+        _ => false,
+    }
+}
+
+/// Whether `inner` is `outer` or somewhere below it. A link contains nothing: only the link itself
+/// is copied, moved or trashed.
+fn contains(outer: &Path, inner: &Path) -> bool {
+    if fs::symlink_metadata(outer).is_ok_and(|metadata| metadata.is_symlink()) {
+        return false;
+    }
+    match (outer.canonicalize(), inner.canonicalize()) {
+        (Ok(outer), Ok(inner)) => inner.starts_with(outer),
+        _ => false,
+    }
+}
+
+/// `name (1).ext`, or the first number that is free.
+fn free_name(path: &Path) -> PathBuf {
+    let is_dir = path.is_dir();
+    let stem = if is_dir {
+        path.file_name()
+    } else {
+        path.file_stem()
+    }
+    .unwrap_or_default();
+    let extension = if is_dir { None } else { path.extension() };
+    (1u32..)
+        .map(|number| {
+            let mut name = stem.to_os_string();
+            name.push(format!(" ({number})"));
+            if let Some(extension) = extension {
+                name.push(".");
+                name.push(extension);
+            }
+            path.with_file_name(name)
+        })
+        .find(|path| !exists(path))
+        .expect("some number is free")
+}
+
+fn tree_size(path: &Path) -> u64 {
+    let Ok(metadata) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if metadata.is_dir() {
+        fs::read_dir(path).map_or(0, |entries| {
+            entries
+                .flatten()
+                .map(|entry| tree_size(&entry.path()))
+                .sum()
+        })
+    } else if metadata.is_symlink() {
+        0
+    } else {
+        metadata.len()
+    }
+}
+
+/// Checks a name typed by the user.
+pub fn check_name(name: &str) -> io::Result<()> {
+    // On Windows `a:b` would silently write a hidden stream of the file `a`.
+    let forbidden: &[char] = if cfg!(windows) {
+        &['/', '\\', ':']
+    } else {
+        &['/']
+    };
+    if name.is_empty() || name == "." || name == ".." || name.contains(forbidden) {
+        return Err(invalid("not a valid name"));
+    }
+    Ok(())
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn invalid(message: &'static str) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, message)
+}
+
+fn cancelled() -> io::Error {
+    io::Error::new(io::ErrorKind::Interrupted, "cancelled")
+}
+
+fn is_cancelled(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::Interrupted
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Fixture {
+        _root: tempfile::TempDir,
+        from: PathBuf,
+        to: PathBuf,
+    }
+
+    fn fixture() -> Fixture {
+        let root = tempfile::tempdir().unwrap();
+        let (from, to) = (root.path().join("from"), root.path().join("to"));
+        fs::create_dir_all(from.join("sub")).unwrap();
+        fs::create_dir(&to).unwrap();
+        fs::write(from.join("議事録.txt"), "new").unwrap();
+        fs::write(from.join("sub/x"), "x").unwrap();
+        Fixture {
+            _root: root,
+            from,
+            to,
+        }
+    }
+
+    fn run(job: Job) -> Report {
+        job.run(&AtomicBool::new(false), &mut |_| {})
+    }
+
+    fn transfer(mode: Mode, sources: &[PathBuf], dest: &Path, conflict: Conflict) -> Report {
+        run(Job::Transfer {
+            mode,
+            sources: sources.to_vec(),
+            dest: dest.to_path_buf(),
+            conflict,
+        })
+    }
+
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn copy_skips_existing_names_and_leaves_no_partial_files() {
+        let f = fixture();
+        fs::write(f.to.join("議事録.txt"), "old").unwrap();
+        let report = transfer(
+            Mode::Copy,
+            &[f.from.join("議事録.txt"), f.from.join("sub")],
+            &f.to,
+            Conflict::Skip,
+        );
+        assert_eq!((report.done, report.errors.len()), (1, 1));
+        assert_eq!(fs::read_to_string(f.to.join("議事録.txt")).unwrap(), "old");
+        assert_eq!(fs::read_to_string(f.to.join("sub/x")).unwrap(), "x");
+        assert_eq!(names(&f.to), ["sub", "議事録.txt"]);
+    }
+
+    #[test]
+    fn keeping_both_and_pasting_in_place_find_a_free_name() {
+        let f = fixture();
+        fs::write(f.to.join("議事録.txt"), "old").unwrap();
+        transfer(
+            Mode::Copy,
+            &[f.from.join("議事録.txt")],
+            &f.to,
+            Conflict::KeepBoth,
+        );
+        assert_eq!(
+            fs::read_to_string(f.to.join("議事録 (1).txt")).unwrap(),
+            "new"
+        );
+        transfer(Mode::Copy, &[f.from.join("sub")], &f.from, Conflict::Skip);
+        assert_eq!(fs::read_to_string(f.from.join("sub (1)/x")).unwrap(), "x");
+    }
+
+    #[test]
+    fn a_directory_never_goes_into_itself() {
+        let f = fixture();
+        for mode in [Mode::Copy, Mode::Move] {
+            let report = transfer(
+                mode,
+                std::slice::from_ref(&f.from),
+                &f.from.join("sub"),
+                Conflict::Skip,
+            );
+            assert_eq!(report.errors.len(), 1, "{mode:?}");
+        }
+        assert_eq!(names(&f.from.join("sub")), ["x"]);
+    }
+
+    #[test]
+    fn move_and_rename_can_be_undone() {
+        let f = fixture();
+        let report = transfer(Mode::Move, &[f.from.join("sub")], &f.to, Conflict::Skip);
+        assert!(f.to.join("sub/x").exists() && !f.from.join("sub").exists());
+        let report = run(Job::Undo(report.undo.unwrap()));
+        assert!(report.errors.is_empty() && report.undo.is_none());
+        assert!(f.from.join("sub/x").exists() && !f.to.join("sub").exists());
+
+        let (old, new) = (f.from.join("議事録.txt"), f.from.join("議事録2.txt"));
+        let report = run(Job::Rename {
+            from: old.clone(),
+            to: new.clone(),
+        });
+        // Something new took the old name: undo must refuse, and stay available.
+        fs::write(&old, "other").unwrap();
+        let report = run(Job::Undo(report.undo.unwrap()));
+        assert_eq!(report.errors.len(), 1);
+        assert_eq!(fs::read_to_string(&old).unwrap(), "other");
+        fs::remove_file(&old).unwrap();
+        assert!(run(Job::Undo(report.undo.unwrap())).errors.is_empty());
+        assert_eq!(fs::read_to_string(&old).unwrap(), "new");
+    }
+
+    #[test]
+    fn moving_across_file_systems_copies_then_removes_the_original() {
+        let f = fixture();
+        let cancel = AtomicBool::new(false);
+        let mut run = Run {
+            cancel: &cancel,
+            emit: &mut |_| {},
+            progress: Progress::default(),
+            steps: Vec::new(),
+            report: Report::default(),
+        };
+        run.move_by_copy(&f.from.join("sub"), &f.to.join("sub"), false)
+            .unwrap();
+        assert_eq!(names(&f.to), ["sub"]);
+        assert!(f.to.join("sub/x").exists() && !f.from.join("sub").exists());
+    }
+
+    #[test]
+    fn cancelling_a_copy_removes_the_partial_file() {
+        let f = fixture();
+        let big = f.from.join("big");
+        fs::write(&big, vec![7; 32 << 20]).unwrap();
+        let cancel = AtomicBool::new(false);
+        let report = Job::Transfer {
+            mode: Mode::Copy,
+            sources: vec![big.clone()],
+            dest: f.to.clone(),
+            conflict: Conflict::Skip,
+        }
+        .run(&cancel, &mut |_| cancel.store(true, Ordering::Relaxed));
+        assert!(report.cancelled && report.undo.is_none());
+        assert!(names(&f.to).is_empty());
+        assert!(big.exists());
+    }
+
+    /// Goes through the real recycle bin, and takes everything out again.
+    #[cfg(windows)]
+    #[test]
+    fn replaced_and_trashed_files_come_back() {
+        let f = fixture();
+        let target = f.to.join("議事録.txt");
+        fs::write(&target, "old").unwrap();
+        let report = transfer(
+            Mode::Move,
+            &[f.from.join("議事録.txt")],
+            &f.to,
+            Conflict::Replace,
+        );
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "new");
+        let report = run(Job::Undo(report.undo.unwrap()));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "old");
+        assert_eq!(
+            fs::read_to_string(f.from.join("議事録.txt")).unwrap(),
+            "new"
+        );
+
+        let report = run(Job::Trash(vec![f.from.join("sub")]));
+        assert!(!f.from.join("sub").exists());
+        let report = run(Job::Undo(report.undo.unwrap()));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert!(f.from.join("sub/x").exists());
+    }
+
+    #[test]
+    fn typed_names_can_not_leave_the_directory() {
+        for name in ["", ".", "..", "a/b"] {
+            assert!(check_name(name).is_err(), "{name:?}");
+        }
+        #[cfg(windows)]
+        assert!(check_name("a:b").is_err());
+        assert!(check_name("議事録 (1).txt").is_ok());
+    }
+}

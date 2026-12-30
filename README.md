@@ -1,0 +1,84 @@
+# futae (二重)
+
+A keyboard-driven two-pane file manager with vim keys, for Windows, macOS and Linux. Built with Rust and [GPUI](https://gpui.rs/).
+
+The screen is two file lists and a log, in the tradition of あふｗ. The keys follow vim and [vifm](https://vifm.info/).
+
+- **Two lists, nothing else.** No parent column and no permanent preview: name, size and date get all the room.
+- **Careful with files.** Copies get their real name only once they are complete, existing files are never overwritten, and `u` undoes copies, moves, renames and trashing.
+- **Works in the background.** Copies and moves queue up with a progress bar while you keep browsing.
+- **Japanese search.** `/giji` finds `議事録.txt`, through Migemo.
+- **Drag and drop** between the panes and to and from other programs.
+- **The Explorer context menu**, by right click or `\` (Windows).
+
+## Build
+
+futae is at an early stage and has only been tried on Windows so far.
+
+```sh
+cargo build --release --locked
+```
+
+On Windows this needs the Visual Studio C++ build tools and a Windows SDK. See the [GPUI docs](https://gpui.rs/docs/installation) for the other systems.
+
+## Use
+
+```sh
+futae [LEFT] [RIGHT] [--config FILE]
+```
+
+Without directories futae opens the ones in the config, or the ones that were open last time.
+
+| Key | Action |
+| --- | --- |
+| `h` `j` `k` `l` | Parent, down, up, enter or open |
+| `gg` `G` `5G` `3j` | First row, last row, row 5, three down |
+| `Tab` | Other pane |
+| `Space` `v` `Ctrl-a` | Mark, mark a range, mark everything |
+| `yy` `dd` `p` | Copy, cut, paste. Cut files stay where they are until pasted |
+| `gc` `gm` | Copy or move to the other pane |
+| `D` | Move to the trash |
+| `u` | Undo the last file operation |
+| `cw` `a` | Rename, create (a trailing `/` makes a directory) |
+| `/` `n` `N` | Search |
+| `e` | Open in the editor |
+| `za` | Show hidden files |
+| `go` | Show this directory in the other pane |
+| `Ctrl-w o` `Ctrl-w v` | One pane, two panes |
+| `Ctrl-c` | Cancel the running file operation |
+| `?` | All keys |
+| `q` | Quit |
+
+Commands: `:cd DIR`, `:mkdir NAME`, `:sort name|ext|size|time` (with `!` reversed), `:delete` (for good, after asking), `:q`, `:q!`.
+
+Dragging to the other pane copies; hold `Shift` when dropping to move. Dragging to other programs always offers a copy.
+
+Undoing a copy moves it to the trash. On macOS, files in the trash have to be put back with the Finder.
+
+## Configure
+
+futae reads `config.toml` from `%APPDATA%\futae` on Windows, `~/.config/futae` on Linux and `~/Library/Application Support/futae` on macOS. Everything is optional.
+
+```toml
+left = "~/src"
+right = "~/Downloads"
+show_hidden = false
+sort = "name"          # name, ext, size or time
+confirm_trash = true
+editor = ["code"]      # without it, files open in their default program
+font_family = "Yu Gothic UI"
+font_size = 14
+
+[bookmarks]            # 'd goes to ~/dotfiles
+d = "~/dotfiles"
+
+[keys]                 # names as in the list below; "none" removes a key
+"<C-g>" = "trash"
+"q" = "none"
+```
+
+Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `create` `edit` `context-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
+
+## License
+
+MIT.
