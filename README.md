@@ -11,6 +11,7 @@ The screen is two file lists and a log, in the tradition of あふｗ. The keys 
 - **A preview when you ask for it.** `w` shows the text, image or directory under the cursor in place of the other pane. The images next to it are read ahead.
 - **Explorer's icons**, including those of each program (Windows). Other systems get plain file and folder icons.
 - **Works in the background.** Copies and moves queue up with a progress bar while you keep browsing.
+- **Your fuzzy finder.** A key can start [kiri](https://github.com/yukimemi/kiri), fzf or zoxide and go to what you choose.
 - **Japanese search.** `/giji` finds `議事録.txt`, through Migemo.
 - **Drag and drop** between the panes and to and from other programs.
 - **The Explorer context menu** (Windows), by right click or `\`. For the directory itself (New, Paste, ...), right-click the empty space, `Shift`+right-click anywhere, or press `|`. Hold `Ctrl` for the extended menu.
@@ -63,6 +64,7 @@ Without directories futae opens the ones in the config, or the ones that were op
 | `ge` | Show the file in Explorer, Finder or the desktop's file manager |
 | `Ctrl-w o` `Ctrl-w v` | One pane, two panes |
 | `Ctrl-c` | Cancel the running file operation |
+| `gl` | All messages, also by clicking the last ones at the bottom; `y` copies them |
 | `?` | All keys |
 | `q` | Quit |
 
@@ -84,7 +86,7 @@ futae looks for a new release in the background when it starts, at most once a d
 
 ## Configure
 
-futae reads `config.toml` from `%APPDATA%\futae` on Windows, `~/.config/futae` on Linux and `~/Library/Application Support/futae` on macOS. Everything is optional.
+futae reads `config.toml` from `~/.config/futae` if that directory exists, on every system. Otherwise from `%APPDATA%\futae` on Windows, `$XDG_CONFIG_HOME/futae` on Linux and `~/Library/Application Support/futae` on macOS. Everything is optional.
 
 ```toml
 left = "~/src"
@@ -118,7 +120,25 @@ w = '{{ vars.work }}'
 s = '{% if is_windows() %}C:/Windows{% else %}/usr{% endif %}'
 ```
 
-Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `file-manager` `context-menu` `folder-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
+Your keys win: a default key that starts with one of them, or the other way round, is dropped. `?` lists what is left.
+
+### Find files with kiri, fzf and others
+
+A key can run any command that prints a path. It gets a terminal in the pane's directory; futae then goes to the first path printed, whether a directory, a file or a line of grep output:
+
+```toml
+[pick]
+"<C-p>" = "kiri files"
+"<C-g>" = "kiri grep"
+"gz" = "zoxide query -i"
+"gf" = "fd --type f | fzf"
+```
+
+The command is run by `cmd` on Windows and `sh` elsewhere. `terminal` sets the program to run it in, such as `terminal = ["wezterm", "start", "--"]`; the default is the console on Windows, Terminal on macOS and `x-terminal-emulator` on Linux.
+
+### Keys
+
+Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `file-manager` `context-menu` `folder-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `log` `help` `quit`.
 
 ## License
 

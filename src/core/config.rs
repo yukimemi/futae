@@ -27,6 +27,9 @@ pub struct Config {
     pub auto_update: bool,
     pub bookmarks: BTreeMap<char, String>,
     pub keys: BTreeMap<String, String>,
+    /// Keys that run a command which prints a path to go to.
+    pub pick: BTreeMap<String, String>,
+    pub terminal: Vec<String>,
 }
 
 impl Default for Config {
@@ -45,6 +48,8 @@ impl Default for Config {
             auto_update: true,
             bookmarks: BTreeMap::new(),
             keys: BTreeMap::new(),
+            pick: BTreeMap::new(),
+            terminal: Vec::new(),
         }
     }
 }
@@ -56,9 +61,9 @@ impl Config {
             return Self::read(&[path.to_path_buf()])
                 .with_context(|| format!("loading {}", path.display()));
         }
-        let dir = dirs::config_dir()
-            .context("no config directory")?
-            .join("futae");
+        let shared = std::env::home_dir().map(|home| home.join(".config").join("futae"));
+        let native = dirs::config_dir().map(|dir| dir.join("futae"));
+        let dir = config_dir(shared, native)?.context("no config directory")?;
         Self::load_dir(&dir)
     }
 
@@ -94,7 +99,20 @@ impl Config {
     }
 
     pub fn keymap(&self) -> Result<Keymap> {
-        Keymap::new(&self.keys)
+        Keymap::new(&self.keys, &self.pick)
+    }
+}
+
+/// `~/.config/futae` wins where it exists, so that dotfiles can be the same on every system.
+fn config_dir(shared: Option<PathBuf>, native: Option<PathBuf>) -> Result<Option<PathBuf>> {
+    let Some(dir) = shared else {
+        return Ok(native);
+    };
+    match fs::metadata(&dir) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some(dir)),
+        Ok(_) => Ok(native),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(native),
+        Err(error) => Err(error).with_context(|| format!("accessing {}", dir.display())),
     }
 }
 
@@ -151,6 +169,9 @@ mod tests {
             "font_size = 0",
             "[keys]\nx = 'nope'",
             "[bookmarks]\nab = '/'",
+            "[pick]\n'<C-p' = 'kiri files'",
+            "[keys]\nx = 'trash'\n[pick]\nx = 'kiri files'",
+            "[keys]\n'<CR>' = 'trash'\n[pick]\n'<Enter>' = 'kiri files'",
         ] {
             assert!(read(text).is_err(), "{text}");
         }
@@ -171,6 +192,19 @@ mod tests {
         assert!(Config::load_dir(&dir.join("config.toml")).is_err());
     }
 
+    #[test]
+    fn the_shared_config_directory_wins_where_it_exists() {
+        let temp = tempfile::tempdir().unwrap();
+        let (shared, native) = (temp.path().join("shared"), temp.path().join("native"));
+        let pick = || config_dir(Some(shared.clone()), Some(native.clone())).unwrap();
+        assert_eq!(pick().as_ref(), Some(&native));
+        fs::write(&shared, "").unwrap();
+        assert_eq!(pick().as_ref(), Some(&native));
+        fs::remove_file(&shared).unwrap();
+        fs::create_dir(&shared).unwrap();
+        assert_eq!(pick().as_ref(), Some(&shared));
+    }
+
     /// The examples in the README have to load.
     #[test]
     fn readme_examples_are_valid() {
@@ -180,10 +214,11 @@ mod tests {
             .skip(1)
             .map(|rest| read(rest.split("```").next().unwrap()).unwrap())
             .collect();
-        let [_, templates] = &examples[..] else {
+        let [_, templates, pickers] = &examples[..] else {
             panic!("{} examples", examples.len())
         };
         assert!(templates.bookmarks[&'w'].ends_with("/work"));
         assert!(!templates.bookmarks[&'s'].contains('{'));
+        assert!(!pickers.pick.is_empty());
     }
 }

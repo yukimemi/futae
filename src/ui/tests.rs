@@ -395,6 +395,50 @@ fn read_ahead_reaches_later_images_under_cache_pressure(cx: &mut TestAppContext)
 }
 
 #[gpui::test]
+fn the_log_view_keeps_earlier_messages(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (filer, mut cx) = open(&f, cx);
+    filer.update(&mut cx, |filer, cx| {
+        for n in 0..1000 {
+            filer.log(Level::Info, format!("line {n}"), cx);
+        }
+    });
+    let top = |cx: &VisualTestContext| {
+        filer.read_with(cx, |filer, _| {
+            let ix = filer.log.view.as_ref()?.logical_scroll_top().item_ix;
+            Some(filer.log.lines.get(ix).map(|line| line.text.to_string()))
+        })
+    };
+    cx.simulate_keystrokes("g l");
+    assert!(cx.debug_bounds("log-view").is_some());
+    cx.simulate_keystrokes("g g");
+    filer.update(&mut cx, |filer, cx| {
+        for n in 1000..1200 {
+            filer.log(Level::Info, format!("line {n}"), cx);
+        }
+    });
+    assert_eq!(top(&cx), Some(Some("line 0".into())));
+    cx.simulate_keystrokes("ctrl-d");
+    assert_ne!(top(&cx), Some(Some("line 0".into())));
+    // Moving in the log doesn't move the cursor, and neither do its other keys act on files.
+    cx.simulate_keystrokes("shift-g j d");
+    assert_eq!(current(&filer, &cx), "a.txt");
+    cx.simulate_keystrokes("y");
+    #[allow(deprecated)]
+    let copied = cx
+        .update(|_, cx| cx.read_from_clipboard())
+        .unwrap()
+        .text()
+        .unwrap();
+    assert_eq!(copied.lines().count(), 1200);
+    for (n, line) in copied.lines().enumerate() {
+        assert_eq!(line.split_once("  ").unwrap().1, format!("line {n}"));
+    }
+    cx.simulate_keystrokes("q");
+    assert_eq!(top(&cx), None);
+}
+
+#[gpui::test]
 fn the_preview_empties_with_the_directory(cx: &mut TestAppContext) {
     let f = fixture();
     let (filer, mut cx) = open(&f, cx);

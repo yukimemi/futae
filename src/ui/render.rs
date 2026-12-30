@@ -6,7 +6,7 @@ use gpui::{
     relative, uniform_list,
 };
 
-use super::{Confirm, Filer, LOG_LINES, Level, MenuOf, Prompt, theme};
+use super::{Confirm, Filer, LOG_LINES, MenuOf, Prompt, theme};
 use crate::core::{config::Config, human_size, keymap::Action, names::Rename, ops::Mode};
 
 /// A row being dragged. The files are looked up when the drag needs them.
@@ -302,7 +302,7 @@ impl Filer {
             .into_any_element()
     }
 
-    fn render_log(&self) -> impl IntoElement + use<> {
+    fn render_log(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let line = px(20.);
         let running = self.jobs.waiting.front().map(|job| {
             let progress = &self.jobs.progress;
@@ -353,7 +353,7 @@ impl Filer {
                 )
         });
         let room = LOG_LINES - usize::from(running.is_some());
-        let skip = self.log.len().saturating_sub(room);
+        let skip = self.log.lines.len().saturating_sub(room);
         div()
             .flex_none()
             .h(line * LOG_LINES as f32 + px(9.))
@@ -363,17 +363,21 @@ impl Filer {
             .border_color(theme::surface())
             .overflow_hidden()
             .text_size(px(12.))
-            .children(self.log[skip..].iter().map(|(level, text)| {
-                let color = match level {
-                    Level::Info => theme::muted(),
-                    Level::Success => theme::success(),
-                    Level::Error => theme::error(),
-                };
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.prompt.is_none() && !this.help {
+                        this.log.toggle();
+                        cx.notify();
+                    }
+                }),
+            )
+            .children(self.log.lines.iter().skip(skip).map(|entry| {
                 div()
                     .h(line)
                     .whitespace_nowrap()
-                    .text_color(color)
-                    .child(text.clone())
+                    .text_color(entry.level.color())
+                    .child(entry.text.clone())
             }))
             .children(running)
     }
@@ -414,7 +418,9 @@ impl Filer {
                 .into_any_element(),
             None => {
                 let pane = &self.sides[self.active].pane;
-                let mode = if pane.visual_anchor.is_some() {
+                let mode = if self.log.view.is_some() {
+                    "LOG"
+                } else if pane.visual_anchor.is_some() {
                     "VISUAL"
                 } else {
                     "NORMAL"
@@ -561,6 +567,7 @@ impl Filer {
             .text_size(px(13.))
             .occlude()
             .children(self.keymap.help().into_iter().map(|(keys, help)| {
+                let help = help.to_string();
                 div()
                     .flex()
                     .gap_4()
@@ -627,9 +634,12 @@ impl Render for Filer {
                         }
                         _ => None,
                     })
+                    .when_some(self.log.view.clone(), |el, view| {
+                        el.child(self.render_log_view(&view, cx))
+                    })
                     .when(self.help, |el| el.child(self.render_help())),
             )
-            .child(self.render_log())
+            .child(self.render_log(cx))
             .child(self.render_status())
     }
 }

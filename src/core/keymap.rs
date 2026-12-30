@@ -65,6 +65,7 @@ actions! {
     ToggleHidden "toggle-hidden" ["za"] "Show or hide hidden files";
     Reload "reload" ["<C-l>", "<F5>"] "Read the directories again";
     CancelJob "cancel-job" ["<C-c>"] "Cancel the running file operation";
+    Log "log" ["gl"] "Show or hide all messages; y copies them";
     Help "help" ["?"] "Show or hide this list";
     Quit "quit" ["q"] "Quit";
 }
@@ -72,34 +73,53 @@ actions! {
 /// In a visual range one key is enough, as in vim.
 const VISUAL_KEYS: &[(&str, Action)] = &[("y", Action::Yank), ("d", Action::Cut)];
 
+/// What a key does.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Bound {
+    Action(Action),
+    /// Runs the command at this index of `Keymap::picks`.
+    Pick(usize),
+}
+
 pub struct Keymap {
-    bindings: HashMap<Vec<String>, Action>,
+    bindings: HashMap<Vec<String>, Bound>,
+    pub picks: Vec<String>,
     pending: Vec<String>,
     count: Option<usize>,
 }
 
 impl Keymap {
-    pub fn new(overrides: &BTreeMap<String, String>) -> Result<Self> {
-        let mut bindings = HashMap::new();
+    pub fn new(
+        overrides: &BTreeMap<String, String>,
+        picks: &BTreeMap<String, String>,
+    ) -> Result<Self> {
+        let mut defaults = HashMap::new();
         for (action, _, keys, _) in Action::ALL {
             for keys in *keys {
-                bindings.insert(parse_keys(keys)?, *action);
+                defaults.insert(parse_keys(keys)?, Bound::Action(*action));
             }
         }
+        let mut bindings = HashMap::new();
         for (keys, name) in overrides {
             let sequence = parse_keys(keys)?;
             if name == "none" {
-                bindings.remove(&sequence);
+                defaults.remove(&sequence);
                 continue;
             }
             let Some((action, ..)) = Action::ALL.iter().find(|(_, known, ..)| known == name) else {
                 bail!("key {keys:?}: unknown action {name:?}");
             };
+            check_start(keys, &sequence)?;
+            bindings.insert(sequence, Bound::Action(*action));
+        }
+        for (ix, keys) in picks.keys().enumerate() {
+            let sequence = parse_keys(keys)?;
+            check_start(keys, &sequence)?;
             ensure!(
-                !sequence[0].starts_with(|c: char| c.is_ascii_digit()),
-                "key {keys:?}: digits are counts and can't start a key sequence"
+                !bindings.contains_key(&sequence),
+                "key {keys:?} of [pick] is configured twice"
             );
-            bindings.insert(sequence, *action);
+            bindings.insert(sequence, Bound::Pick(ix));
         }
         for long in bindings.keys() {
             for end in 1..long.len() {
@@ -112,8 +132,17 @@ impl Keymap {
                 }
             }
         }
+        // Configured keys win over default ones that would get in their way. Otherwise a new
+        // default key could make a config that used to work invalid.
+        defaults.retain(|keys, _| {
+            !bindings
+                .keys()
+                .any(|own: &Vec<String>| own.starts_with(keys) || keys.starts_with(own))
+        });
+        bindings.extend(defaults);
         Ok(Self {
             bindings,
+            picks: picks.values().cloned().collect(),
             pending: Vec::new(),
             count: None,
         })
@@ -127,7 +156,7 @@ impl Keymap {
             + &self.pending.concat()
     }
 
-    pub fn feed(&mut self, key: String, visual: bool) -> Option<(Action, Option<usize>)> {
+    pub fn feed(&mut self, key: String, visual: bool) -> Option<(Bound, Option<usize>)> {
         if self.pending.is_empty() {
             if let Ok(digit) = key.parse::<usize>()
                 && (digit != 0 || self.count.is_some())
@@ -141,13 +170,13 @@ impl Keymap {
                 return None;
             }
             if visual && let Some((_, action)) = VISUAL_KEYS.iter().find(|(keys, _)| *keys == key) {
-                return Some((*action, self.count.take()));
+                return Some((Bound::Action(*action), self.count.take()));
             }
         }
         self.pending.push(key);
-        if let Some(&action) = self.bindings.get(&self.pending) {
+        if let Some(&bound) = self.bindings.get(&self.pending) {
             self.pending.clear();
-            return Some((action, self.count.take()));
+            return Some((bound, self.count.take()));
         }
         if !self
             .bindings
@@ -161,12 +190,12 @@ impl Keymap {
     }
 
     /// Every action that has a key, in display order.
-    pub fn help(&self) -> Vec<(String, &'static str)> {
-        let keys_of = |wanted: Action| {
+    pub fn help(&self) -> Vec<(String, &str)> {
+        let keys_of = |wanted: Bound| {
             let mut keys: Vec<String> = self
                 .bindings
                 .iter()
-                .filter(|(_, action)| **action == wanted)
+                .filter(|(_, bound)| **bound == wanted)
                 .map(|(keys, _)| keys.concat())
                 .collect();
             keys.sort_by_key(|keys| (keys.len(), keys.clone()));
@@ -174,10 +203,25 @@ impl Keymap {
         };
         Action::ALL
             .iter()
-            .map(|(action, _, _, help)| (keys_of(*action), *help))
+            .map(|(action, _, _, help)| (Bound::Action(*action), *help))
+            .chain(
+                self.picks
+                    .iter()
+                    .enumerate()
+                    .map(|(ix, command)| (Bound::Pick(ix), &**command)),
+            )
+            .map(|(bound, help)| (keys_of(bound), help))
             .filter(|(keys, _)| !keys.is_empty())
             .collect()
     }
+}
+
+fn check_start(keys: &str, sequence: &[String]) -> Result<()> {
+    ensure!(
+        !sequence[0].starts_with(|c: char| c.is_ascii_digit()),
+        "key {keys:?}: digits are counts and can't start a key sequence"
+    );
+    Ok(())
 }
 
 /// Splits `<C-w>o` into `<C-w>` and `o`. `<lt>` is a literal `<`.
@@ -304,7 +348,7 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        Keymap::new(&overrides)
+        Keymap::new(&overrides, &BTreeMap::new())
     }
 
     fn feed(keymap: &mut Keymap, keys: &str, visual: bool) -> Vec<(Action, Option<usize>)> {
@@ -312,11 +356,29 @@ mod tests {
             .unwrap()
             .into_iter()
             .filter_map(|key| keymap.feed(key, visual))
+            .map(|(bound, count)| match bound {
+                Bound::Action(action) => (action, count),
+                Bound::Pick(_) => unreachable!(),
+            })
             .collect()
     }
 
     fn action(action: Action, count: Option<usize>) -> (Action, Option<usize>) {
         (action, count)
+    }
+
+    #[test]
+    fn configured_keys_win_over_default_ones_in_their_way() {
+        // `gl` and `dd` are defaults.
+        let mut map = keymap(&[("gla", "undo"), ("d", "trash")]).unwrap();
+        assert_eq!(
+            feed(&mut map, "gladgg", false),
+            [
+                action(Action::Undo, None),
+                action(Action::Trash, None),
+                action(Action::Top, None),
+            ]
+        );
     }
 
     #[test]
@@ -372,8 +434,8 @@ mod tests {
         ] {
             assert!(keymap(&[(keys, name)]).is_err(), "{keys} = {name}");
         }
-        // `d` alone would make `dd` unreachable.
-        assert!(keymap(&[("d", "trash")]).is_err());
+        // `x` alone would make `xy` unreachable.
+        assert!(keymap(&[("x", "trash"), ("xy", "undo")]).is_err());
         assert!(keymap(&[("d", "trash"), ("dd", "none")]).is_ok());
     }
 

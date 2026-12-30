@@ -3,6 +3,8 @@
 mod edit_names;
 mod icons;
 mod input;
+mod log;
+mod pick;
 mod preview;
 mod render;
 #[cfg(windows)]
@@ -15,7 +17,8 @@ use std::{
     collections::HashSet,
     io,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, ExitStatus},
+    sync::mpsc,
 };
 
 use async_channel::Receiver;
@@ -30,7 +33,7 @@ use crate::core::{
     ex::{self, Ex},
     expand_path, items,
     jobs::{Event, Queue},
-    keymap::{Action, Keymap, token},
+    keymap::{Action, Bound, Keymap, token},
     names,
     ops::{self, Conflict, Job, Mode, Report, Undo},
     pane::{Entry, ListOptions, Pane, list},
@@ -161,6 +164,7 @@ pub struct Filer {
     preview: Option<Preview>,
     bookmarks: Bookmarks,
     name_edit: Option<NameEdit>,
+    picking: Option<Task<()>>,
     icons: Option<Icons>,
     options: ListOptions,
     config: Config,
@@ -169,7 +173,7 @@ pub struct Filer {
     search: Option<Search>,
     prompt: Option<Prompt>,
     help: bool,
-    log: Vec<(Level, SharedString)>,
+    log: log::Log,
     jobs: Queue,
     undo: Vec<Undo>,
     quitting: bool,
@@ -242,6 +246,7 @@ impl Filer {
             only: false,
             preview: None,
             name_edit: None,
+            picking: None,
             options: ListOptions {
                 hidden: config.show_hidden,
                 sort: config.sort,
@@ -253,7 +258,7 @@ impl Filer {
             search: None,
             prompt: None,
             help: false,
-            log: Vec::new(),
+            log: log::Log::default(),
             jobs,
             undo: Vec::new(),
             quitting: false,
@@ -346,9 +351,7 @@ impl Filer {
     }
 
     fn log(&mut self, level: Level, line: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.log.push((level, line.into()));
-        let excess = self.log.len().saturating_sub(LOG_LINES);
-        self.log.drain(..excess);
+        self.log.push(level, line.into());
         cx.notify();
     }
 
@@ -519,9 +522,17 @@ impl Filer {
             self.help = !matches!(&*key, "?" | "q" | "<Esc>");
             return;
         }
+        if self.log.view.is_some() {
+            return self.log_key(key, cx);
+        }
         let visual = self.sides[self.active].pane.visual_anchor.is_some();
-        if let Some((action, count)) = self.keymap.feed(key, visual) {
-            self.run(action, count, window, cx);
+        match self.keymap.feed(key, visual) {
+            Some((Bound::Action(action), count)) => self.run(action, count, window, cx),
+            Some((Bound::Pick(ix), _)) => {
+                let command = self.keymap.picks[ix].clone();
+                self.pick(&command, window, cx);
+            }
+            None => {}
         }
     }
 
@@ -679,6 +690,7 @@ impl Filer {
                     self.log(Level::Info, "nothing to cancel", cx);
                 }
             }
+            Action::Log => self.log.toggle(),
             Action::Help => self.help = true,
             Action::Quit => self.quit(false, cx),
         }
@@ -981,13 +993,27 @@ impl Filer {
         self.spawn(command, cx);
     }
 
-    fn spawn(&mut self, mut command: Command, cx: &mut Context<Self>) {
+    /// How it exits, once it does. `None` if it didn't start, and the log says why.
+    fn spawn(
+        &mut self,
+        mut command: Command,
+        cx: &mut Context<Self>,
+    ) -> Option<mpsc::Receiver<ExitStatus>> {
         match command.spawn() {
             // Waited for, or it would stay around as a zombie on Unix.
-            Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
+            Ok(mut child) => {
+                let (sender, exited) = mpsc::channel();
+                std::thread::spawn(move || {
+                    if let Ok(status) = child.wait() {
+                        sender.send(status).ok();
+                    }
+                });
+                Some(exited)
+            }
             Err(error) => {
                 let program = command.get_program().to_string_lossy();
                 self.log(Level::Error, format!("{program}: {error}"), cx);
+                None
             }
         }
     }

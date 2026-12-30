@@ -8,6 +8,7 @@ pub mod keymap;
 pub mod names;
 pub mod ops;
 pub mod pane;
+pub mod pick;
 pub mod preview;
 pub mod search;
 pub mod trash;
