@@ -1,5 +1,6 @@
 //! The window: state and what the keys do. Drawing is in `render`.
 
+mod edit_names;
 mod icons;
 mod input;
 mod preview;
@@ -30,10 +31,12 @@ use crate::core::{
     expand_path, items,
     jobs::{Event, Queue},
     keymap::{Action, Keymap, token},
+    names,
     ops::{self, Conflict, Job, Mode, Report, Undo},
     pane::{Entry, ListOptions, Pane, list},
     search::{self, Search},
 };
+use edit_names::NameEdit;
 use icons::Icons;
 use input::{InputEvent, TextInput};
 use preview::Preview;
@@ -93,6 +96,10 @@ impl TextPrompt {
 enum Confirm {
     Trash(Vec<PathBuf>),
     Delete(Vec<PathBuf>),
+    Rename {
+        renames: Vec<names::Rename>,
+        saved: std::sync::Arc<edit_names::Saved>,
+    },
     Conflict {
         mode: Mode,
         sources: Vec<PathBuf>,
@@ -111,6 +118,9 @@ impl Confirm {
                 "Delete {} for good? This can't be undone.  [y] yes  [n] no",
                 items(paths.len())
             ),
+            Self::Rename { renames, .. } => {
+                format!("Rename {}?  [y] yes  [n] no", items(renames.len()))
+            }
             Self::Conflict { conflicts, .. } => {
                 let more = if conflicts.len() > 1 {
                     format!(" and {} more", conflicts.len() - 1)
@@ -140,6 +150,7 @@ pub struct Filer {
     only: bool,
     preview: Option<Preview>,
     bookmarks: Bookmarks,
+    name_edit: Option<NameEdit>,
     icons: Option<Icons>,
     options: ListOptions,
     config: Config,
@@ -218,6 +229,7 @@ impl Filer {
             active: 0,
             only: false,
             preview: None,
+            name_edit: None,
             options: ListOptions {
                 hidden: config.show_hidden,
                 sort: config.sort,
@@ -261,6 +273,20 @@ impl Filer {
                 if handled.is_err() {
                     break;
                 }
+            }
+        })
+        .detach();
+    }
+
+    /// Logs the version an update installed, once there is one.
+    pub fn announce_update(installed: Receiver<String>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            if let Ok(version) = installed.recv().await {
+                this.update(cx, |this, cx| {
+                    let line = format!("futae {version} is installed and runs from the next start");
+                    this.log(Level::Success, line, cx);
+                })
+                .ok();
             }
         })
         .detach();
@@ -538,6 +564,17 @@ impl Filer {
                 Some(undo) => self.jobs.push(Job::Undo(undo)),
                 None => self.log(Level::Info, "nothing to undo", cx),
             },
+            Action::Rename if pane.selected().len() > 1 => {
+                let paths = self.take_targets();
+                self.edit_names(paths, window, cx);
+            }
+            Action::RenameInEditor => {
+                if pane.selected().is_empty() {
+                    pane.mark_all();
+                }
+                let paths = self.take_targets();
+                self.edit_names(paths, window, cx);
+            }
             Action::Rename => {
                 if let Some(entry) = pane.current() {
                     let (path, name) = (entry.path.clone(), entry.name.to_string());
@@ -694,6 +731,10 @@ impl Filer {
     }
 
     fn answer(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let ("y", Some(Prompt::Confirm(Confirm::Rename { saved, .. }))) = (key, &self.prompt) {
+            self.confirm_names(saved.clone(), cx);
+            return;
+        }
         let Some(Prompt::Confirm(confirm)) = self.prompt.take() else {
             return;
         };
@@ -879,10 +920,17 @@ impl Filer {
             .args(arguments)
             .args(&paths)
             .current_dir(&self.sides[self.active].pane.dir);
+        self.spawn(command, cx);
+    }
+
+    fn spawn(&mut self, mut command: Command, cx: &mut Context<Self>) {
         match command.spawn() {
             // Waited for, or it would stay around as a zombie on Unix.
             Ok(mut child) => drop(std::thread::spawn(move || child.wait())),
-            Err(error) => self.log(Level::Error, format!("{program}: {error}"), cx),
+            Err(error) => {
+                let program = command.get_program().to_string_lossy();
+                self.log(Level::Error, format!("{program}: {error}"), cx);
+            }
         }
     }
 

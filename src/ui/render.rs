@@ -6,8 +6,8 @@ use gpui::{
     relative, uniform_list,
 };
 
-use super::{Filer, LOG_LINES, Level, Prompt, theme};
-use crate::core::{config::Config, human_size, keymap::Action, ops::Mode};
+use super::{Confirm, Filer, LOG_LINES, Level, Prompt, theme};
+use crate::core::{config::Config, human_size, keymap::Action, names::Rename, ops::Mode};
 
 /// A row being dragged. The files are looked up when the drag needs them.
 #[derive(Clone, Copy)]
@@ -495,6 +495,46 @@ impl Filer {
             })
     }
 
+    fn render_renames(&self, renames: &[Rename]) -> impl IntoElement + use<> {
+        let name = |path: &std::path::Path| -> SharedString {
+            let name = path.file_name().unwrap_or_default();
+            name.to_string_lossy().into_owned().into()
+        };
+        let cell = || {
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_overflow(TextOverflow::TruncateMiddle("…".into()))
+        };
+        let rows = renames.iter().map(|(from, to)| {
+            div()
+                .px_3()
+                .h(row_height(&self.config))
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(cell().text_color(theme::muted()).child(name(from)))
+                .child(div().flex_none().text_color(theme::accent()).child("→"))
+                .child(cell().child(name(to)))
+        });
+        div()
+            .id("renames")
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .max_h_full()
+            .overflow_y_scroll()
+            .py_1()
+            .bg(theme::background())
+            .border_t_1()
+            .border_color(theme::accent())
+            .occlude()
+            .children(rows)
+    }
+
     fn render_help(&self) -> impl IntoElement + use<> {
         div()
             .id("help")
@@ -565,6 +605,12 @@ impl Render for Filer {
                     .children(sides)
                     .when(matches!(self.prompt, Some(Prompt::Bookmark { .. })), |el| {
                         el.child(self.render_bookmarks(cx))
+                    })
+                    .children(match &self.prompt {
+                        Some(Prompt::Confirm(Confirm::Rename { renames, .. })) => {
+                            Some(self.render_renames(renames))
+                        }
+                        _ => None,
                     })
                     .when(self.help, |el| el.child(self.render_help())),
             )

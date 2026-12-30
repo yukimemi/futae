@@ -51,7 +51,8 @@ actions! {
     MoveToOther "move-to-other" ["gm"] "Move to the other pane";
     Trash "trash" ["D"] "Move to the trash";
     Undo "undo" ["u"] "Undo the last file operation";
-    Rename "rename" ["cw"] "Rename";
+    Rename "rename" ["cw"] "Rename; in the editor if several files are marked";
+    RenameInEditor "rename-in-editor" ["R"] "Rename the marked files, or all, in the editor";
     Create "create" ["a"] "Create a file, or a directory with a trailing /";
     Edit "edit" ["e"] "Open in the editor";
     ContextMenu "context-menu" ["\\", "<Menu>", "<S-F10>"] "Open the Explorer context menu (Windows)";

@@ -55,6 +55,7 @@ Without directories futae opens the ones in the config, or the ones that were op
 | `D` | Move to the trash |
 | `u` | Undo the last file operation |
 | `cw` `a` | Rename, create (a trailing `/` makes a directory) |
+| `R` | Rename in the editor: the marked files, or all of them. `cw` does this too when several are marked |
 | `/` `n` `N` | Search |
 | `e` | Open in the editor |
 | `za` | Show hidden files |
@@ -70,7 +71,15 @@ Dragging to the other pane copies; hold `Shift` when dropping to move. Dragging 
 
 The preview takes the place of the other pane, but `gc` and `gm` still go to that pane's directory. It reads UTF-8, UTF-16, Shift_JIS and EUC-JP text, and doesn't download files that are only online, as in OneDrive.
 
+`R` opens the names in your editor, one per line. Edit them and save the file: futae lists the changes and asks before it renames. Keep one line per file; swapping names is fine, and `u` brings all of them back. The editor is `editor` from the config, or `VISUAL` or `EDITOR`, or the default program for text files. On macOS and Linux, an editor that runs in a terminal has to be started in one, for example `editor = ["wezterm", "start", "--", "nvim"]`.
+
 Undoing a copy moves it to the trash. On macOS, files in the trash have to be put back with the Finder.
+
+## Update
+
+futae looks for a new release in the background when it starts, at most once a day, and installs it without asking. The log says so, and the new version runs from the next start. `auto_update = false` in the config turns this off. If the config fails to load, futae skips automatic updates.
+
+`futae --check-update` only tells whether there is a newer release, and `futae --self-update` installs it right away. Updates are the binaries from GitHub Releases, also when futae was installed with Cargo. Only `--self-update` falls back to `cargo install` for such an installation, if the binary can't be downloaded.
 
 ## Configure
 
@@ -87,6 +96,7 @@ font_family = "Yu Gothic UI"
 font_size = 14
 preview_font_family = "BIZ UDGothic"
 icons = true
+auto_update = true
 
 [bookmarks]            # 'd goes to ~/dotfiles
 d = "~/dotfiles"
@@ -96,7 +106,18 @@ d = "~/dotfiles"
 "q" = "none"
 ```
 
-Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `create` `edit` `context-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
+futae also merges `config.*.toml` and `config.local.toml` from the same directory over `config.toml`. The files are templates, read with [teravars](https://github.com/yukimemi/teravars), so one config can serve several machines:
+
+```toml
+[vars]
+work = '{{ home() }}/work'   # single quotes, because of the \ in Windows paths
+
+[bookmarks]
+w = '{{ vars.work }}'
+s = '{% if is_windows() %}C:/Windows{% else %}/usr{% endif %}'
+```
+
+Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `context-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `help` `quit`.
 
 ## License
 

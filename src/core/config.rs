@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -24,6 +24,7 @@ pub struct Config {
     pub font_size: f32,
     pub preview_font_family: Option<String>,
     pub icons: bool,
+    pub auto_update: bool,
     pub bookmarks: BTreeMap<char, String>,
     pub keys: BTreeMap<String, String>,
 }
@@ -41,6 +42,7 @@ impl Default for Config {
             font_size: 14.,
             preview_font_family: None,
             icons: true,
+            auto_update: true,
             bookmarks: BTreeMap::new(),
             keys: BTreeMap::new(),
         }
@@ -54,13 +56,21 @@ impl Config {
             return Self::read(&[path.to_path_buf()])
                 .with_context(|| format!("loading {}", path.display()));
         }
-        let Some(dir) = dirs::config_dir()
-            .map(|dir| dir.join("futae"))
-            .filter(|dir| dir.is_dir())
-        else {
-            return Ok(Self::default());
-        };
-        let files = teravars::discover_config_files(&dir)
+        let dir = dirs::config_dir()
+            .context("no config directory")?
+            .join("futae");
+        Self::load_dir(&dir)
+    }
+
+    fn load_dir(dir: &Path) -> Result<Self> {
+        match fs::metadata(dir) {
+            Ok(metadata) => ensure!(metadata.is_dir(), "{} is not a directory", dir.display()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(error) => {
+                return Err(error).with_context(|| format!("accessing {}", dir.display()));
+            }
+        }
+        let files = teravars::discover_config_files(dir)
             .with_context(|| format!("looking for config files in {}", dir.display()))?;
         Self::read(&files).with_context(|| format!("loading config from {}", dir.display()))
     }
@@ -146,17 +156,34 @@ mod tests {
         }
     }
 
-    /// The example in the README has to load.
     #[test]
-    fn readme_example_is_valid() {
+    fn only_a_missing_config_directory_uses_defaults() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("futae");
+        assert!(Config::load_dir(&dir).unwrap().auto_update);
+
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("config.toml"), "auto_update = false").unwrap();
+        assert!(!Config::load_dir(&dir).unwrap().auto_update);
+
+        // An invalid path fails metadata lookup with an error other than NotFound.
+        assert!(Config::load_dir(&temp.path().join("invalid\0path")).is_err());
+        assert!(Config::load_dir(&dir.join("config.toml")).is_err());
+    }
+
+    /// The examples in the README have to load.
+    #[test]
+    fn readme_examples_are_valid() {
         let readme = include_str!("../../README.md");
-        let example = readme
+        let examples: Vec<_> = readme
             .split("```toml\n")
-            .nth(1)
-            .unwrap()
-            .split("```")
-            .next()
-            .unwrap();
-        read(example).unwrap();
+            .skip(1)
+            .map(|rest| read(rest.split("```").next().unwrap()).unwrap())
+            .collect();
+        let [_, templates] = &examples[..] else {
+            panic!("{} examples", examples.len())
+        };
+        assert!(templates.bookmarks[&'w'].ends_with("/work"));
+        assert!(!templates.bookmarks[&'s'].contains('{'));
     }
 }

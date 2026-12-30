@@ -1,6 +1,6 @@
 [package]
 name = "futae"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 description = "Keyboard-driven two-pane file manager with vim keys"
@@ -21,13 +21,16 @@ gpui = { version = "0.3.0", git = "https://github.com/zed-industries/gpui", rev 
 gpui_platform = { version = "0.3.0", git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37", features = ["font-kit", "wayland", "x11"] }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "tiff", "webp"] }
 jiff = "1.1.1"
+kaishin = "0.7.5"
 kiri-migemo = "0.13.1"
 natord = "1.0.9"
 pollster = "1.0.3"
 regex = "1.13.2"
 renamore = "0.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
+tempfile = "3.27"
 teravars = { version = "0.14.0", features = ["merge"] }
+tokio = { version = "1", features = ["rt"] }
 toml = "1.2.3"
 # Upstream is unmaintained and 5.4.2 is its last release. Only src/core/trash.rs uses it.
 trash = "=5.4.2"
@@ -52,7 +55,6 @@ windows = { version = "0.101.0", features = [
 
 [dev-dependencies]
 gpui = { version = "0.3.0", git = "https://github.com/zed-industries/gpui", rev = "8033604e6b36262fd4548998ff5d0091d824ff37", features = ["test-support"] }
-tempfile = "3.27"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1.34"

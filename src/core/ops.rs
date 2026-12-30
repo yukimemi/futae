@@ -14,6 +14,7 @@ use std::{
 
 use super::{
     items,
+    names::{Rename, waits_for_another},
     trash::{self, Trashed},
 };
 
@@ -46,6 +47,7 @@ pub enum Job {
         from: PathBuf,
         to: PathBuf,
     },
+    RenameAll(Vec<Rename>),
     Create {
         path: PathBuf,
         dir: bool,
@@ -101,6 +103,7 @@ impl Job {
             Job::Trash(paths) => format!("trash {}", items(paths.len())),
             Job::Delete(paths) => format!("delete {}", items(paths.len())),
             Job::Rename { from, to } => format!("rename {} → {}", file_name(from), file_name(to)),
+            Job::RenameAll(renames) => format!("rename {}", items(renames.len())),
             Job::Create { path, .. } => format!("create {}", file_name(path)),
             Job::Undo(undo) => format!("undo: {}", undo.label),
         }
@@ -145,6 +148,7 @@ impl Job {
                 });
                 Ok(())
             }),
+            Job::RenameAll(renames) => run.rename_all(&renames),
             Job::Create { path, dir } => run.each(vec![path], |run, path| {
                 if dir {
                     fs::create_dir(path)?;
@@ -202,6 +206,65 @@ impl Run<'_> {
                     .push(format!("{}: {error}", path.display())),
             }
         }
+    }
+
+    fn rename_all(&mut self, renames: &[Rename]) {
+        self.report.total = renames.len();
+        let (waiting, free): (Vec<_>, Vec<_>) = renames
+            .iter()
+            .partition(|rename| waits_for_another(renames, rename));
+        // Everything whose new name is still in use steps aside first. Then all names are free.
+        let mut aside = Vec::new();
+        for (from, to) in waiting {
+            let partial = partial_path(from.parent().unwrap_or(from));
+            match self.rename_step(from, &partial) {
+                Ok(()) => aside.push((from, partial, to)),
+                Err(error) => self.rename_failed(from, &error),
+            }
+        }
+        for (from, to) in free {
+            match self.rename_step(from, to) {
+                Ok(()) => self.renamed(to),
+                Err(error) => self.rename_failed(from, &error),
+            }
+        }
+        for (from, partial, to) in aside {
+            let Err(error) = self.rename_step(&partial, to) else {
+                self.renamed(to);
+                continue;
+            };
+            self.rename_failed(from, &error);
+            match rename_new(&partial, from) {
+                Ok(()) => self.steps.retain(
+                    |step| !matches!(step, Step::MoveBack { from, .. } if *from == partial),
+                ),
+                Err(error) => self.report.errors.push(format!(
+                    "{} is now called {}: {error}",
+                    from.display(),
+                    file_name(&partial)
+                )),
+            }
+        }
+    }
+
+    fn rename_step(&mut self, from: &Path, to: &Path) -> io::Result<()> {
+        rename_new(from, to)?;
+        self.steps.push(Step::MoveBack {
+            from: to.to_path_buf(),
+            to: from.to_path_buf(),
+        });
+        Ok(())
+    }
+
+    fn renamed(&mut self, to: &Path) {
+        self.report.done += 1;
+        self.report.focus.get_or_insert_with(|| to.to_path_buf());
+    }
+
+    fn rename_failed(&mut self, from: &Path, error: &io::Error) {
+        self.report
+            .errors
+            .push(format!("{}: {error}", from.display()));
     }
 
     /// Latest step first. Steps that fail stay undoable.
@@ -339,9 +402,7 @@ impl Run<'_> {
 
     /// Copies `source` to a temporary name in `dest`, or leaves nothing behind.
     fn copy_partial(&mut self, source: &Path, dest: &Path) -> io::Result<PathBuf> {
-        static NEXT: AtomicU32 = AtomicU32::new(0);
-        let number = NEXT.fetch_add(1, Ordering::Relaxed);
-        let partial = dest.join(format!(".futae-{}-{number}.partial", std::process::id()));
+        let partial = partial_path(dest);
         // Without this check a failure would clean up a file that isn't ours.
         if exists(&partial) {
             return Err(io::Error::new(
@@ -523,6 +584,13 @@ fn copy_link(source: &Path, target: &Path) -> io::Result<()> {
     } else {
         symlink_file(link, target)
     }
+}
+
+/// A temporary name in `dir`.
+fn partial_path(dir: &Path) -> PathBuf {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".futae-{}-{number}.partial", std::process::id()))
 }
 
 /// Renames without ever overwriting.
@@ -804,6 +872,45 @@ mod tests {
         fs::remove_file(&old).unwrap();
         assert!(run(Job::Undo(report.undo.unwrap())).errors.is_empty());
         assert_eq!(fs::read_to_string(&old).unwrap(), "new");
+    }
+
+    #[test]
+    fn swapped_and_shifted_names_rename_and_undo() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        let contents = || -> Vec<(String, String)> {
+            let read = |name: String| (name.clone(), fs::read_to_string(path(&name)).unwrap());
+            names(dir.path()).into_iter().map(read).collect()
+        };
+        for name in ["a", "b", "c", "x", "y"] {
+            fs::write(path(name), name).unwrap();
+        }
+        let before = contents();
+        // a and b swap, x takes the place of y, and c only changes its case.
+        let renames = [("a", "b"), ("b", "a"), ("x", "y"), ("y", "z"), ("c", "C")];
+        let renames = renames.map(|(from, to)| (path(from), path(to))).to_vec();
+        let report = run(Job::RenameAll(renames));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(report.done, 5);
+        let expected = [("C", "c"), ("a", "b"), ("b", "a"), ("y", "x"), ("z", "y")];
+        assert_eq!(contents(), expected.map(|(n, c)| (n.into(), c.into())));
+        assert!(run(Job::Undo(report.undo.unwrap())).errors.is_empty());
+        assert_eq!(contents(), before);
+    }
+
+    #[test]
+    fn a_failed_rename_keeps_the_old_name() {
+        let f = fixture();
+        let (a, b) = (f.from.join("sub"), f.from.join("gone"));
+        // `gone` doesn't exist, and `taken` appeared after the check.
+        fs::write(f.from.join("taken"), "").unwrap();
+        let before = names(&f.from);
+        let report = run(Job::RenameAll(vec![
+            (a, f.from.join("taken")),
+            (b, f.from.join("new")),
+        ]));
+        assert_eq!((report.done, report.errors.len()), (0, 2));
+        assert_eq!(names(&f.from), before);
     }
 
     #[test]

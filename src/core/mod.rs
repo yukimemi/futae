@@ -5,6 +5,7 @@ pub mod config;
 pub mod ex;
 pub mod jobs;
 pub mod keymap;
+pub mod names;
 pub mod ops;
 pub mod pane;
 pub mod preview;
