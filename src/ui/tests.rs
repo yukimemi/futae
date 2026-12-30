@@ -184,6 +184,26 @@ fn files_dropped_from_the_os_are_copied_into_the_pane_under_the_pointer(cx: &mut
     assert!(outside.exists());
 }
 
+#[gpui::test]
+fn bookmarks_are_set_listed_and_removed(cx: &mut TestAppContext) {
+    let f = fixture();
+    let (filer, mut cx) = open(&f, cx);
+    let dir = |cx: &VisualTestContext| {
+        filer.read_with(cx, |filer, _| filer.sides[filer.active].pane.dir.clone())
+    };
+    cx.simulate_keystrokes("m q tab ' escape");
+    assert_eq!(dir(&cx), f.right, "Escape goes nowhere");
+    cx.simulate_keystrokes("'");
+    assert!(cx.debug_bounds("bookmarks").is_some());
+    cx.simulate_keystrokes("q");
+    assert_eq!(dir(&cx), f.left);
+    assert!(cx.debug_bounds("bookmarks").is_none());
+    cx.simulate_keystrokes("h :");
+    cx.simulate_input("delmarks q");
+    cx.simulate_keystrokes("enter ' q");
+    assert_eq!(dir(&cx), f.root.path());
+}
+
 fn preview(filer: &Entity<Filer>, cx: &VisualTestContext) -> Option<String> {
     filer.read_with(cx, |filer, _| filer.preview.as_ref()?.text())
 }

@@ -1,5 +1,6 @@
 //! The window: state and what the keys do. Drawing is in `render`.
 
+mod icons;
 mod input;
 mod preview;
 mod render;
@@ -23,15 +24,17 @@ use gpui::{
 };
 
 use crate::core::{
+    bookmarks::Bookmarks,
     config::{Config, State},
     ex::{self, Ex},
     expand_path, items,
     jobs::{Event, Queue},
-    keymap::{Action, Binding, Keymap, token},
+    keymap::{Action, Keymap, token},
     ops::{self, Conflict, Job, Mode, Report, Undo},
     pane::{Entry, ListOptions, Pane, list},
     search::{self, Search},
 };
+use icons::Icons;
 use input::{InputEvent, TextInput};
 use preview::Preview;
 
@@ -59,6 +62,10 @@ enum Prompt {
         _events: Subscription,
     },
     Confirm(Confirm),
+    /// Waits for the letter. The bookmarks are listed meanwhile.
+    Bookmark {
+        set: bool,
+    },
 }
 
 enum TextPrompt {
@@ -132,6 +139,8 @@ pub struct Filer {
     active: usize,
     only: bool,
     preview: Option<Preview>,
+    bookmarks: Bookmarks,
+    icons: Option<Icons>,
     options: ListOptions,
     config: Config,
     keymap: Keymap,
@@ -192,7 +201,14 @@ impl Filer {
             .spawn(async { search::preload() })
             .detach();
 
+        let file = if cx.is_test() {
+            None
+        } else {
+            Bookmarks::default_file()
+        };
         let mut this = Self {
+            bookmarks: Bookmarks::new(&config.bookmarks, file),
+            icons: Self::start_icons(&config, window, cx),
             sides: dirs.map(|dir| Side {
                 pane: Pane::new(dir),
                 scroll: UniformListScrollHandle::new(),
@@ -404,19 +420,29 @@ impl Filer {
         cx.stop_propagation();
         cx.notify();
 
-        if let Some(Prompt::Confirm(_)) = self.prompt {
-            self.answer(&key, cx);
-            return;
+        match self.prompt {
+            Some(Prompt::Confirm(_)) => return self.answer(&key, cx),
+            Some(Prompt::Bookmark { set }) => {
+                self.prompt = None;
+                // Named keys such as <Esc> are longer.
+                if let Ok(letter) = key.parse() {
+                    if set {
+                        self.set_bookmark(letter, cx);
+                    } else {
+                        self.goto_bookmark(letter, cx);
+                    }
+                }
+                return;
+            }
+            _ => {}
         }
         if self.help {
             self.help = !matches!(&*key, "?" | "q" | "<Esc>");
             return;
         }
         let visual = self.sides[self.active].pane.visual_anchor.is_some();
-        match self.keymap.feed(key, visual) {
-            Some((Binding::Action(action), count)) => self.run(action, count, window, cx),
-            Some((Binding::Goto(dir), _)) => self.load(self.active, dir, None, cx),
-            None => {}
+        if let Some((action, count)) = self.keymap.feed(key, visual) {
+            self.run(action, count, window, cx);
         }
     }
 
@@ -484,6 +510,13 @@ impl Filer {
                 self.close_preview(cx);
             }
             Action::Split => self.only = false,
+            Action::GotoBookmark | Action::SetBookmark => {
+                if let Err(error) = self.bookmarks.reload() {
+                    self.log(Level::Error, format!("{error:#}"), cx);
+                }
+                let set = action == Action::SetBookmark;
+                self.prompt = Some(Prompt::Bookmark { set });
+            }
             Action::Preview => self.toggle_preview(cx),
             Action::PreviewDown => self.scroll_preview(times),
             Action::PreviewUp => self.scroll_preview(-times),
@@ -796,6 +829,14 @@ impl Filer {
                     self.prompt = Some(Prompt::Confirm(Confirm::Delete(paths)));
                 }
             }
+            Ok(Ex::DeleteBookmarks(keys)) => {
+                for key in keys {
+                    match self.bookmarks.remove(key) {
+                        Ok(()) => self.log(Level::Info, format!("removed bookmark {key}"), cx),
+                        Err(error) => self.log(Level::Error, format!("{error:#}"), cx),
+                    }
+                }
+            }
             Ok(Ex::Quit { force }) => self.quit(force, cx),
             Err(message) => self.log(Level::Error, message, cx),
         }
@@ -894,6 +935,54 @@ impl Filer {
             "the context menu is only available on Windows",
             cx,
         );
+    }
+
+    #[cfg(windows)]
+    fn start_icons(config: &Config, window: &Window, cx: &mut Context<Self>) -> Option<Icons> {
+        if !config.icons || cx.is_test() {
+            return None;
+        }
+        let size = render::icon_size(config).to_f64() as f32 * window.scale_factor();
+        let (icons, loaded) = Icons::start(size.round() as i32);
+        cx.spawn(async move |this, cx| {
+            while let Ok(first) = loaded.recv().await {
+                let updated = this.update(cx, |this, cx| {
+                    if let Some(icons) = &mut this.icons {
+                        icons.loaded(first);
+                        while let Ok(next) = loaded.try_recv() {
+                            icons.loaded(next);
+                        }
+                    }
+                    cx.notify();
+                });
+                if updated.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Some(icons)
+    }
+
+    #[cfg(not(windows))]
+    fn start_icons(config: &Config, _: &Window, _: &mut Context<Self>) -> Option<Icons> {
+        config.icons.then(Icons::new)
+    }
+
+    fn set_bookmark(&mut self, letter: char, cx: &mut Context<Self>) {
+        let dir = self.sides[self.active].pane.dir.clone();
+        let message = format!("bookmark {letter}: {}", dir.display());
+        match self.bookmarks.set(letter, dir) {
+            Ok(()) => self.log(Level::Info, message, cx),
+            Err(error) => self.log(Level::Error, format!("{error:#}"), cx),
+        }
+    }
+
+    fn goto_bookmark(&mut self, letter: char, cx: &mut Context<Self>) {
+        match self.bookmarks.get(letter).map(Path::to_path_buf) {
+            Some(dir) => self.load(self.active, dir, None, cx),
+            None => self.log(Level::Info, format!("no bookmark {letter}"), cx),
+        }
     }
 
     fn select_row(&mut self, side: usize, ix: usize, cx: &mut Context<Self>) {

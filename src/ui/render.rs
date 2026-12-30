@@ -1,8 +1,8 @@
-use std::{ops::Range, time::SystemTime};
+use std::{ops::Range, sync::Arc, time::SystemTime};
 
 use gpui::{
-    AnyElement, Context, ExternalDragPayload, ExternalPaths, FileDragPaths, MouseButton,
-    MouseDownEvent, Pixels, Point, SharedString, TextOverflow, Window, div, prelude::*, px,
+    AnyElement, Context, ExternalDragPayload, ExternalPaths, FileDragPaths, Image, MouseButton,
+    MouseDownEvent, Pixels, Point, SharedString, TextOverflow, Window, div, img, prelude::*, px,
     relative, uniform_list,
 };
 
@@ -61,11 +61,17 @@ pub fn row_height(config: &Config) -> Pixels {
     (px(config.font_size) * 1.7).round()
 }
 
+/// 16 pixels, the size icons are drawn for, at the default font size.
+pub fn icon_size(config: &Config) -> Pixels {
+    (px(config.font_size) * 1.15).round()
+}
+
 impl Filer {
     fn render_row(
         &self,
         side: usize,
         ix: usize,
+        icon: Option<Arc<Image>>,
         columns: Columns,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -110,6 +116,11 @@ impl Filer {
                     .text_color(theme::mark())
                     .children(selected.then_some("*")),
             )
+            .when(self.icons.is_some(), |row| {
+                let size = icon_size(&self.config);
+                let icon = icon.map(|icon| img(icon).size_full());
+                row.child(div().size(size).flex_none().children(icon))
+            })
             .child(
                 div()
                     .flex_1()
@@ -262,7 +273,11 @@ impl Filer {
                     this.pane.entries.len(),
                     cx.processor(move |this, range: Range<usize>, _, cx| {
                         range
-                            .map(|ix| this.render_row(side, ix, columns, cx))
+                            .map(|ix| {
+                                let entry = &this.sides[side].pane.entries[ix];
+                                let icon = this.icons.as_mut().and_then(|icons| icons.get(entry));
+                                this.render_row(side, ix, icon, columns, cx)
+                            })
                             .collect::<Vec<_>>()
                     }),
                 )
@@ -373,6 +388,15 @@ impl Filer {
                 .whitespace_nowrap()
                 .child(confirm.message())
                 .into_any_element(),
+            Some(Prompt::Bookmark { set }) => bar
+                .text_color(theme::mark())
+                .whitespace_nowrap()
+                .child(if *set {
+                    "Bookmark this directory: type a letter  [Esc] cancel"
+                } else {
+                    "Go to a bookmark: type its letter  [Esc] cancel"
+                })
+                .into_any_element(),
             None => {
                 let pane = &self.sides[self.active].pane;
                 let mode = if pane.visual_anchor.is_some() {
@@ -405,6 +429,70 @@ impl Filer {
                     .into_any_element()
             }
         }
+    }
+
+    fn render_bookmarks(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let bookmarks = self.bookmarks.all();
+        let is_empty = bookmarks.is_empty();
+        let rows = bookmarks.into_iter().map(|(letter, path)| {
+            div()
+                .id(SharedString::from(letter.to_string()))
+                .h(row_height(&self.config))
+                .px_3()
+                .flex()
+                .items_center()
+                .gap_3()
+                .hover(|row| row.bg(theme::surface()))
+                .child(
+                    div()
+                        .w(px(20.))
+                        .flex_none()
+                        .text_color(theme::accent())
+                        .child(letter.to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_overflow(TextOverflow::TruncateStart("…".into()))
+                        .child(path.display().to_string()),
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |this, _, _, cx| {
+                        if let Some(Prompt::Bookmark { set: false }) = this.prompt {
+                            this.prompt = None;
+                            this.goto_bookmark(letter, cx);
+                            cx.notify();
+                        }
+                    }),
+                )
+        });
+        div()
+            .id("bookmarks")
+            .debug_selector(|| "bookmarks".into())
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .max_h_full()
+            .overflow_y_scroll()
+            .py_1()
+            .bg(theme::background())
+            .border_t_1()
+            .border_color(theme::accent())
+            .occlude()
+            .children(rows)
+            .when(is_empty, |el| {
+                el.child(
+                    div()
+                        .px_3()
+                        .text_color(theme::muted())
+                        .child("no bookmarks yet"),
+                )
+            })
     }
 
     fn render_help(&self) -> impl IntoElement + use<> {
@@ -475,6 +563,9 @@ impl Render for Filer {
                     .min_h_0()
                     .flex()
                     .children(sides)
+                    .when(matches!(self.prompt, Some(Prompt::Bookmark { .. })), |el| {
+                        el.child(self.render_bookmarks(cx))
+                    })
                     .when(self.help, |el| el.child(self.render_help())),
             )
             .child(self.render_log())

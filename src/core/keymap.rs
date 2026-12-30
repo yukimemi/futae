@@ -3,10 +3,7 @@
 //! A key is a token: the character it types (`j`, `G`, `:`) or a name in angle brackets
 //! (`<C-w>`, `<Tab>`, `<S-F10>`).
 
-use std::{
-    collections::{BTreeMap, HashMap},
-    path::PathBuf,
-};
+use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Result, bail, ensure};
 
@@ -41,6 +38,8 @@ actions! {
     Preview "preview" ["w"] "Show or hide the preview in place of the other pane";
     PreviewDown "preview-down" ["J", "<C-e>"] "Scroll the preview down";
     PreviewUp "preview-up" ["K", "<C-y>"] "Scroll the preview up";
+    GotoBookmark "goto-bookmark" ["'"] "List the bookmarks and go to one";
+    SetBookmark "set-bookmark" ["m"] "Bookmark this directory with a letter";
     Mark "mark" ["<Space>"] "Mark and move down";
     MarkAll "mark-all" ["<C-a>"] "Mark everything";
     Visual "visual" ["v"] "Start or end a range";
@@ -70,34 +69,19 @@ actions! {
 /// In a visual range one key is enough, as in vim.
 const VISUAL_KEYS: &[(&str, Action)] = &[("y", Action::Yank), ("d", Action::Cut)];
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum Binding {
-    Action(Action),
-    Goto(PathBuf),
-}
-
 pub struct Keymap {
-    bindings: HashMap<Vec<String>, Binding>,
+    bindings: HashMap<Vec<String>, Action>,
     pending: Vec<String>,
     count: Option<usize>,
 }
 
 impl Keymap {
-    pub fn new(
-        overrides: &BTreeMap<String, String>,
-        bookmarks: &BTreeMap<char, PathBuf>,
-    ) -> Result<Self> {
+    pub fn new(overrides: &BTreeMap<String, String>) -> Result<Self> {
         let mut bindings = HashMap::new();
         for (action, _, keys, _) in Action::ALL {
             for keys in *keys {
-                bindings.insert(parse_keys(keys)?, Binding::Action(*action));
+                bindings.insert(parse_keys(keys)?, *action);
             }
-        }
-        for (&key, path) in bookmarks {
-            bindings.insert(
-                vec!["'".into(), key.to_string()],
-                Binding::Goto(path.clone()),
-            );
         }
         for (keys, name) in overrides {
             let sequence = parse_keys(keys)?;
@@ -112,7 +96,7 @@ impl Keymap {
                 !sequence[0].starts_with(|c: char| c.is_ascii_digit()),
                 "key {keys:?}: digits are counts and can't start a key sequence"
             );
-            bindings.insert(sequence, Binding::Action(*action));
+            bindings.insert(sequence, *action);
         }
         for long in bindings.keys() {
             for end in 1..long.len() {
@@ -140,7 +124,7 @@ impl Keymap {
             + &self.pending.concat()
     }
 
-    pub fn feed(&mut self, key: String, visual: bool) -> Option<(Binding, Option<usize>)> {
+    pub fn feed(&mut self, key: String, visual: bool) -> Option<(Action, Option<usize>)> {
         if self.pending.is_empty() {
             if let Ok(digit) = key.parse::<usize>()
                 && (digit != 0 || self.count.is_some())
@@ -154,13 +138,13 @@ impl Keymap {
                 return None;
             }
             if visual && let Some((_, action)) = VISUAL_KEYS.iter().find(|(keys, _)| *keys == key) {
-                return Some((Binding::Action(*action), self.count.take()));
+                return Some((*action, self.count.take()));
             }
         }
         self.pending.push(key);
-        if let Some(binding) = self.bindings.get(&self.pending) {
+        if let Some(&action) = self.bindings.get(&self.pending) {
             self.pending.clear();
-            return Some((binding.clone(), self.count.take()));
+            return Some((action, self.count.take()));
         }
         if !self
             .bindings
@@ -173,33 +157,22 @@ impl Keymap {
         None
     }
 
-    /// Every action that has a key, and every bookmark, in display order.
-    pub fn help(&self) -> Vec<(String, String)> {
-        let keys_of = |wanted: &Binding| {
+    /// Every action that has a key, in display order.
+    pub fn help(&self) -> Vec<(String, &'static str)> {
+        let keys_of = |wanted: Action| {
             let mut keys: Vec<String> = self
                 .bindings
                 .iter()
-                .filter(|(_, b)| *b == wanted)
+                .filter(|(_, action)| **action == wanted)
                 .map(|(keys, _)| keys.concat())
                 .collect();
             keys.sort_by_key(|keys| (keys.len(), keys.clone()));
             keys.join("  ")
         };
-        let actions = Action::ALL
+        Action::ALL
             .iter()
-            .map(|(action, _, _, help)| (keys_of(&Binding::Action(*action)), help.to_string()));
-        let mut bookmarks: Vec<_> = self
-            .bindings
-            .iter()
-            .filter_map(|(keys, binding)| match binding {
-                Binding::Goto(path) => Some((keys.concat(), path.display().to_string())),
-                Binding::Action(_) => None,
-            })
-            .collect();
-        bookmarks.sort();
-        actions
+            .map(|(action, _, _, help)| (keys_of(*action), *help))
             .filter(|(keys, _)| !keys.is_empty())
-            .chain(bookmarks)
             .collect()
     }
 }
@@ -328,10 +301,10 @@ mod tests {
             .iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
-        Keymap::new(&overrides, &BTreeMap::from([('d', "/dotfiles".into())]))
+        Keymap::new(&overrides)
     }
 
-    fn feed(keymap: &mut Keymap, keys: &str, visual: bool) -> Vec<(Binding, Option<usize>)> {
+    fn feed(keymap: &mut Keymap, keys: &str, visual: bool) -> Vec<(Action, Option<usize>)> {
         parse_keys(keys)
             .unwrap()
             .into_iter()
@@ -339,8 +312,8 @@ mod tests {
             .collect()
     }
 
-    fn action(action: Action, count: Option<usize>) -> (Binding, Option<usize>) {
-        (Binding::Action(action), count)
+    fn action(action: Action, count: Option<usize>) -> (Action, Option<usize>) {
+        (action, count)
     }
 
     #[test]
@@ -355,12 +328,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            feed(&mut map, "5ggG<C-w>o'd", false),
+            feed(&mut map, "5ggG<C-w>o", false),
             [
                 action(Action::Top, Some(5)),
                 action(Action::Bottom, None),
                 action(Action::Only, None),
-                (Binding::Goto("/dotfiles".into()), None),
             ]
         );
     }

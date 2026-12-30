@@ -1,5 +1,6 @@
 //! Everything that doesn't need a window. Nothing in here may depend on gpui.
 
+pub mod bookmarks;
 pub mod config;
 pub mod ex;
 pub mod jobs;
