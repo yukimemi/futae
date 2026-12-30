@@ -23,7 +23,7 @@ image = { version = "0.25.10", default-features = false, features = ["bmp", "gif
 jiff = "1.1.1"
 kiri-migemo = "0.13.1"
 natord = "1.0.9"
-pollster = "1"
+pollster = "1.0.3"
 regex = "1.13.2"
 renamore = "0.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
