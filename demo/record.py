@@ -13,7 +13,7 @@ import time
 WIDTH, HEIGHT, CAPTION = 1100, 640, 44
 FPS = 12
 # The panes show where the files are, so not a random name.
-WORK = Path("/tmp/futae")
+WORK = Path("/tmp/futae-demo")
 MODIFIED = 1767603600  # 2026-01-05 09:00 UTC
 CONFIG = """
 auto_update = false
@@ -185,6 +185,8 @@ def main():
     # Replaces the output only once verified, so a failed run keeps the last good GIF.
     recording = output.with_name(f"{output.stem}.recording{output.suffix}")
     work, home = WORK, WORK / "home"
+    # Left behind by a run that was killed.
+    shutil.rmtree(work, ignore_errors=True)
     work.mkdir()
     try:
         for name, text in FILES.items():
