@@ -3,13 +3,13 @@
 use std::{
     io,
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
 };
 
 /// Enough to find the item in the trash again.
 #[derive(Clone, Debug)]
 pub struct Trashed {
     pub original: PathBuf,
+    #[cfg(not(target_os = "macos"))]
     at: i64,
 }
 
@@ -18,6 +18,7 @@ pub fn delete(path: &Path) -> io::Result<Trashed> {
     trash::delete(path).map_err(io::Error::other)?;
     Ok(Trashed {
         original,
+        #[cfg(not(target_os = "macos"))]
         at: now(),
     })
 }
@@ -33,7 +34,9 @@ fn resolve_parent(path: &Path) -> io::Result<PathBuf> {
     Ok(parent.canonicalize()?.join(name))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn now() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_secs() as i64)
