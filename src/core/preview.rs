@@ -2,13 +2,14 @@
 
 use std::{
     fs::{self, File},
-    io::{self, Cursor, Read},
+    io::{self, Cursor, Read, Seek},
     path::Path,
 };
 
 use encoding_rs::{EUC_JP, Encoding, SHIFT_JIS, WINDOWS_1252};
 use fast_image_resize::{FilterType, ResizeAlg, ResizeOptions, Resizer};
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader};
+use heifer::FileTypeResult;
+use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits, RgbaImage};
 
 use super::{
     human_size, items,
@@ -21,6 +22,8 @@ const LINE_CHARS: usize = 4000;
 const SVG_BYTES: u64 = 4 * 1024 * 1024;
 /// More pixels than a pane has.
 const IMAGE_SIDE: u32 = 2048;
+/// Those `image` doesn't know.
+const OTHER_IMAGES: [&str; 4] = ["heic", "heif", "hif", "svg"];
 
 pub struct Preview {
     /// Size, encoding and the like, for the header.
@@ -39,9 +42,11 @@ pub enum Body {
 /// Whether it is worth reading ahead, going by the name only.
 pub fn is_image_name(path: &Path) -> bool {
     ImageFormat::from_path(path).is_ok_and(|format| format.reading_enabled())
-        || path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("svg"))
+        || path.extension().is_some_and(|extension| {
+            OTHER_IMAGES
+                .iter()
+                .any(|other| extension.eq_ignore_ascii_case(other))
+        })
 }
 
 pub fn load(path: &Path, options: ListOptions) -> Preview {
@@ -89,8 +94,15 @@ fn read(path: &Path, options: ListOptions) -> io::Result<Preview> {
     let mut head = Vec::new();
     File::open(path)?.take(TEXT_BYTES).read_to_end(&mut head)?;
     let mut broken = None;
-    if image::guess_format(&head).is_ok_and(|format| format.reading_enabled()) {
-        match read_image(path) {
+    let image = if is_heif(&head) {
+        Some(read_heif(path))
+    } else if image::guess_format(&head).is_ok_and(|format| format.reading_enabled()) {
+        Some(read_image(path))
+    } else {
+        None
+    };
+    if let Some(image) = image {
+        match image {
             Ok((tiff, width, height)) => {
                 return Ok(Preview {
                     note: format!("{width} × {height}  {size}"),
@@ -133,8 +145,36 @@ fn is_online_only(_: &fs::Metadata) -> bool {
     false
 }
 
+/// Goes by the brand: videos start with `ftyp` too.
+fn is_heif(head: &[u8]) -> bool {
+    // With less than the brand to go by, the answer would be "maybe".
+    head.len() >= 12
+        && matches!(
+            heifer::check_file_type(head),
+            FileTypeResult::Supported | FileTypeResult::MayBe
+        )
+}
+
+/// Like `read_image`, for HEIC and HEIF.
+fn read_heif(path: &Path) -> anyhow::Result<(Vec<u8>, u32, u32)> {
+    let mut file = File::open(path)?;
+    let info = heifer::read_info_reader(&file)?;
+    file.rewind()?;
+    let options = heifer::Options::new()
+        .with_max_memory_bytes(Limits::default().max_alloc.unwrap_or(0))
+        .with_fallback_to_coded_color(true);
+    // Turned as the container says. The Exif orientation repeats that and must not be applied.
+    let image = heifer::decode_reader_preview_rgba8(
+        &file,
+        &heifer::PreviewOptions::new(IMAGE_SIDE, IMAGE_SIDE).with_decode_options(options),
+    )?;
+    let image = RgbaImage::from_raw(image.width, image.height, image.data)
+        .expect("four bytes for each pixel");
+    Ok((to_tiff(&image)?, info.width, info.height))
+}
+
 /// The image upright and no larger than needed, as TIFF, and its real dimensions.
-fn read_image(path: &Path) -> image::ImageResult<(Vec<u8>, u32, u32)> {
+fn read_image(path: &Path) -> anyhow::Result<(Vec<u8>, u32, u32)> {
     let mut decoder = ImageReader::open(path)?
         .with_guessed_format()?
         .into_decoder()?;
@@ -145,11 +185,13 @@ fn read_image(path: &Path) -> image::ImageResult<(Vec<u8>, u32, u32)> {
     if width.max(height) > IMAGE_SIDE {
         image = shrink(image);
     }
+    Ok((to_tiff(&image.into_rgba8())?, width, height))
+}
+
+fn to_tiff(image: &RgbaImage) -> image::ImageResult<Vec<u8>> {
     let mut tiff = Vec::new();
-    image
-        .into_rgba8()
-        .write_to(&mut Cursor::new(&mut tiff), ImageFormat::Tiff)?;
-    Ok((tiff, width, height))
+    image.write_to(&mut Cursor::new(&mut tiff), ImageFormat::Tiff)?;
+    Ok(tiff)
 }
 
 /// To `IMAGE_SIDE` on the longer side. `image` has this too, but takes many times as long.
@@ -297,6 +339,42 @@ mod tests {
         ] {
             assert!(matches!(preview.body, Body::Message(_)));
         }
+    }
+
+    #[test]
+    fn heic_is_turned_once_and_converted_to_srgb() {
+        // 12×5 pixels, red then blue in Display P3, turned 90° clockwise by the container and
+        // with an Exif orientation that says the same.
+        let heic = include_bytes!("../testdata/rotated-p3.heic");
+        let shown = preview("photo.jpg", heic);
+        assert!(shown.note.starts_with("5 × 12"), "{}", shown.note);
+        let Body::Tiff(tiff) = shown.body else {
+            panic!()
+        };
+        let image = image::load_from_memory(&tiff).unwrap().into_rgba8();
+        assert_eq!(image.dimensions(), (5, 12));
+        // P3 (200, 40, 40) lies outside sRGB: red rises and green clips.
+        let [red, green, _, alpha] = image.get_pixel(0, 0).0;
+        assert!(red > 210 && green < 20 && alpha == 255, "{red} {green}");
+        assert!(image.get_pixel(4, 11).0[2] > 190);
+
+        let cut = preview("cut.heic", &heic[..300]);
+        assert!(matches!(cut.body, Body::Message(message) if message != "binary file"));
+    }
+
+    #[test]
+    fn what_only_resembles_heic_is_not_read_as_such() {
+        let video = preview("a.mp4", b"\0\0\0\x18ftypisom\0\0\0\0isomhvc1");
+        assert!(matches!(video.body, Body::Message(message) if message == "binary file"));
+        assert_eq!(
+            lines(&preview("a.txt", b"The ftypheic brand")),
+            ["The ftypheic brand"]
+        );
+        let mut png = Vec::new();
+        DynamicImage::new_rgb8(3, 2)
+            .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+            .unwrap();
+        assert!(preview("exported.heic", &png).note.starts_with("3 × 2"));
     }
 
     #[test]
