@@ -341,11 +341,11 @@ impl Original {
 }
 
 /// Removes what was copied. Nothing at all if it is not what it was, or if there is more now:
-/// that has no copy. `still` is asked before each removal. Fails with whether some of it is gone
-/// already.
+/// that has no copy. `still` is asked about each, by its index, before any is removed and again
+/// right before it is. Fails with whether some of it is gone already.
 fn remove_originals(
     originals: &[Original],
-    still: impl Fn() -> io::Result<()>,
+    still: impl Fn(usize) -> io::Result<()>,
 ) -> Result<(), (io::Error, bool)> {
     let copied: HashSet<&Path> = originals.iter().map(|one| one.path.as_path()).collect();
     let changed = |path: &Path| {
@@ -353,8 +353,8 @@ fn remove_originals(
         io::Error::other(format!("{path} was changed while it was copied"))
     };
     let check = || -> io::Result<()> {
-        still()?;
-        for original in originals {
+        for (index, original) in originals.iter().enumerate() {
+            still(index)?;
             if !original.is_unchanged()? {
                 return Err(changed(&original.path));
             }
@@ -370,9 +370,9 @@ fn remove_originals(
         Ok(())
     };
     check().map_err(|error| (error, false))?;
-    for (removed, original) in originals.iter().rev().enumerate() {
+    for (removed, (index, original)) in originals.iter().enumerate().rev().enumerate() {
         let path = &original.path;
-        still().map_err(|error| (error, removed > 0))?;
+        still(index).map_err(|error| (error, removed > 0))?;
         // Again right before, as it may have been replaced while others were removed.
         if !original
             .is_unchanged()
@@ -689,18 +689,33 @@ impl Run<'_> {
         let partial = self.copy_partial(source, dest);
         let originals = self.originals.take().unwrap_or_default();
         self.place(&partial?, target, replace)?;
-        let published = place::of_any(target);
-        let copy_is_there = || exists(target) && place::of_any(target) == published;
-        // Removing the original is safe only while it is where it was and the copy is still there.
-        let still = || -> io::Result<()> {
+        // Where each original was copied to, and what is there now.
+        let copies: Vec<(PathBuf, Option<Number>)> = originals
+            .iter()
+            .map(|original| {
+                let inside = original.path.strip_prefix(source).unwrap_or(Path::new(""));
+                // Joining nothing would add a separator, which follows a link.
+                let copy = if inside.as_os_str().is_empty() {
+                    target.to_path_buf()
+                } else {
+                    target.join(inside)
+                };
+                let number = place::of_any(&copy);
+                (copy, number)
+            })
+            .collect();
+        let copy_is_there = |(copy, number): &(PathBuf, Option<Number>)| {
+            exists(copy) && place::of_any(copy) == *number
+        };
+        // Removing an original is safe only while it is where it was and its copy is still there.
+        let still = |index: usize| -> io::Result<()> {
             if let Some((dir, number)) = parent {
                 place::check_dir(dir, number)?;
             }
-            if !copy_is_there() {
-                let target = target.display();
-                return Err(io::Error::other(format!(
-                    "{target} is not the copy any more"
-                )));
+            let copy = &copies[index];
+            if !copy_is_there(copy) {
+                let copy = copy.0.display();
+                return Err(io::Error::other(format!("{copy} is not the copy any more")));
             }
             Ok(())
         };
@@ -715,10 +730,11 @@ impl Run<'_> {
             Some((original.number?, copy?))
         }));
         remove_originals(&originals, still).map_err(|(error, partly)| {
-            if partly || !copy_is_there() {
-                self.report
-                    .touched
-                    .extend([source.to_path_buf(), target.to_path_buf()]);
+            if partly {
+                self.report.touched.push(source.to_path_buf());
+            }
+            if partly || !copies.first().is_some_and(copy_is_there) {
+                self.report.touched.push(target.to_path_buf());
                 // Trashing the copy would take what is gone from the original with it, or what is
                 // in its place now.
                 let what = if partly { "only part of " } else { "" };
