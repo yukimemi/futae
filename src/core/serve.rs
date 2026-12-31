@@ -200,8 +200,10 @@ impl<W: Write> Server<W> {
         let (result, job) = match self.call(call) {
             Ok(Answer::Value(result)) => (result, None),
             Ok(Answer::Tree(result, listed)) => {
+                // Held until they are noted, so that no request made for these rows comes before.
+                let mut state = lock(&self.state);
                 self.send(json!({ "id": id, "result": result }));
-                let known = &mut lock(&self.state).listed;
+                let known = &mut state.listed;
                 for (dir, number) in listed {
                     match number {
                         Some(number) => known.insert(dir, number),

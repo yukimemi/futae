@@ -56,7 +56,16 @@ fn number(path: &Path, follow: bool) -> Option<Number> {
         fs::symlink_metadata(path)
     };
     let metadata = metadata.ok()?;
-    Some((metadata.dev(), metadata.ino().into()))
+    let mut number = u128::from(metadata.ino());
+    // Linux gives the number of a removed directory to the next one that is created, so when it
+    // was created counts too.
+    if cfg!(target_os = "linux")
+        && let Ok(created) = metadata.created()
+        && let Ok(created) = created.duration_since(std::time::UNIX_EPOCH)
+    {
+        number = number << 64 | u128::from(created.as_nanos() as u64);
+    }
+    Some((metadata.dev(), number))
 }
 
 #[cfg(windows)]
