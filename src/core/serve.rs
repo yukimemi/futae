@@ -7,14 +7,13 @@
 
 use std::{
     collections::{HashSet, VecDeque},
-    fs,
     io::{BufRead, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     thread,
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -175,36 +174,6 @@ pub fn run(config: Config, input: impl BufRead, output: impl Write + Send + 'sta
     Ok(read?)
 }
 
-/// Renames are ordered and undone by which path is inside which, as spelled. That holds as long as
-/// there is no link anywhere below the directory they have in common.
-fn check_links(paths: &[PathBuf]) -> Result<()> {
-    let dirs: HashSet<&Path> = paths.iter().filter_map(|path| path.parent()).collect();
-    let Some(mut common) = dirs.iter().next().copied() else {
-        return Ok(());
-    };
-    while !dirs.iter().all(|dir| dir.starts_with(common)) {
-        common = common
-            .parent()
-            .context("nothing renamed: the files have no directory in common")?;
-    }
-    let real = |dir: &Path| {
-        fs::canonicalize(dir).with_context(|| format!("nothing renamed: {}", dir.display()))
-    };
-    let real_common = real(common)?;
-    for dir in dirs {
-        let expected = real_common.join(dir.strip_prefix(common)?);
-        let (found, expected) = (names::key(&real(dir)?), names::key(&expected));
-        // As paths, since joining nothing leaves a separator at the end.
-        if Path::new(&found) != Path::new(&expected) {
-            anyhow::bail!(
-                "nothing renamed: {} is reached through a link; rename what is in it separately",
-                dir.display()
-            );
-        }
-    }
-    Ok(())
-}
-
 /// Also turns the `/` that editors use on Windows into `\\`.
 fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.into())
@@ -276,7 +245,8 @@ impl<W: Write> Server<W> {
                 {
                     anyhow::bail!("nothing renamed: {} has a `..`", path.display());
                 }
-                check_links(&paths)?;
+                // Answered now; the job checks again when it runs, as the tree may change meanwhile.
+                ops::check_links(&paths)?;
                 let renames = names::plan_names(&paths, &names).map_err(anyhow::Error::msg)?;
                 if renames.is_empty() {
                     return Ok(Answer::Value(json!({ "queued": false })));

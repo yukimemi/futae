@@ -7,11 +7,13 @@
 //! - Links are never followed when deleting.
 
 use std::{
+    collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
+use anyhow::Context;
 use serde::Deserialize;
 
 use super::{
@@ -34,6 +36,36 @@ pub enum Conflict {
     Skip,
     Replace,
     KeepBoth,
+}
+
+/// Renames are ordered and undone by which path is inside which, as spelled. That holds as long as
+/// there is no link anywhere below the directory they have in common.
+pub fn check_links(paths: &[PathBuf]) -> anyhow::Result<()> {
+    let dirs: HashSet<&Path> = paths.iter().filter_map(|path| path.parent()).collect();
+    let Some(mut common) = dirs.iter().next().copied() else {
+        return Ok(());
+    };
+    while !dirs.iter().all(|dir| dir.starts_with(common)) {
+        common = common
+            .parent()
+            .context("nothing renamed: the files have no directory in common")?;
+    }
+    let real = |dir: &Path| {
+        fs::canonicalize(dir).with_context(|| format!("nothing renamed: {}", dir.display()))
+    };
+    let real_common = real(common)?;
+    for dir in dirs {
+        let expected = real_common.join(dir.strip_prefix(common)?);
+        let (found, expected) = (key(&real(dir)?), key(&expected));
+        // As paths, since joining nothing leaves a separator at the end.
+        if Path::new(&found) != Path::new(&expected) {
+            anyhow::bail!(
+                "nothing renamed: {} is reached through a link; rename what is in it separately",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug)]
@@ -226,6 +258,11 @@ impl Run<'_> {
 
     fn rename_all(&mut self, renames: &[Rename]) {
         self.report.total = renames.len();
+        let paths: Vec<PathBuf> = renames.iter().map(|(from, _)| from.clone()).collect();
+        if let Err(error) = check_links(&paths) {
+            self.report.errors.push(format!("{error:#}"));
+            return;
+        }
         // What is in a directory comes before the directory, whose old path is gone afterwards.
         let depth = |(from, _): &Rename| from.components().count();
         let mut renames = renames.to_vec();
@@ -1105,6 +1142,41 @@ mod tests {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(fs::read_to_string(path("a/x")).unwrap(), "mine");
         assert_eq!(fs::read_to_string(path("b/y")).unwrap(), "b's");
+    }
+
+    #[test]
+    fn rename_all_refuses_a_directory_replaced_by_a_link_after_it_was_planned() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        fs::create_dir(path("a")).unwrap();
+        fs::write(path("a/x"), "").unwrap();
+        let renames = [("a", "b"), ("a/x", "a/y")];
+        let renames: Vec<_> = renames.map(|(from, to)| (path(from), path(to))).to_vec();
+        let paths: Vec<_> = renames.iter().map(|(from, _)| from.clone()).collect();
+        assert!(check_links(&paths).is_ok());
+        // Before the job runs, `a` makes way for a link to an unrelated directory.
+        fs::rename(path("a"), path("kept")).unwrap();
+        fs::create_dir(path("other")).unwrap();
+        fs::write(path("other/x"), "unrelated").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("other", path("a")).unwrap();
+        // A junction needs no privilege.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(path("a"))
+                .arg(path("other"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let report = run(Job::RenameAll(renames));
+        assert_eq!((report.done, report.errors.len()), (0, 1));
+        assert!(report.undo.is_none());
+        assert_eq!(fs::read_to_string(path("other/x")).unwrap(), "unrelated");
+        assert!(path("a").exists() && !path("b").exists());
     }
 
     #[test]
