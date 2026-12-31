@@ -5,12 +5,15 @@
 //! - A copy is written under a temporary name and only gets its real name once it is complete.
 //! - Undoing a copy trashes it; nothing is deleted for good unless the job says so.
 //! - Links are never followed when deleting.
+//! - Nothing is renamed, moved or undone in a directory that took the place of the one meant.
+//! - Moving to another file system removes only what was copied, and nothing if any of it changed.
 
 use std::{
     collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::SystemTime,
 };
 
 use anyhow::Context;
@@ -19,6 +22,7 @@ use serde::Deserialize;
 use super::{
     items,
     names::{Rename, key, leaving, waits_for_another},
+    place::{self, Known, Number},
     trash::{self, Trashed},
 };
 
@@ -78,6 +82,8 @@ pub enum Job {
         sources: Vec<PathBuf>,
         dest: PathBuf,
         conflict: Conflict,
+        /// Only for moving.
+        known: Known,
     },
     Trash(Vec<PathBuf>),
     /// For good.
@@ -85,9 +91,10 @@ pub enum Job {
     Rename {
         from: PathBuf,
         to: PathBuf,
+        known: Known,
     },
     /// With what `check_links` returned, if the job has to find the same directory when it runs.
-    RenameAll(Vec<Rename>, Option<PathBuf>),
+    RenameAll(Vec<Rename>, Option<PathBuf>, Known),
     Create {
         path: PathBuf,
         dir: bool,
@@ -98,7 +105,7 @@ pub enum Job {
 #[derive(Debug)]
 pub struct Undo {
     label: String,
-    steps: Vec<Step>,
+    steps: Vec<(Step, Places)>,
 }
 
 #[derive(Debug)]
@@ -107,6 +114,69 @@ enum Step {
     MoveBack { from: PathBuf, to: PathBuf },
     Restore(Trashed),
     RemoveEmptyDir(PathBuf),
+}
+
+/// Where a step will find what it is about, as it was right after what it undoes.
+#[derive(Debug)]
+struct Places {
+    parents: [Option<Number>; 2],
+    item: Option<Number>,
+}
+
+impl Step {
+    fn parents(&self) -> [Option<&Path>; 2] {
+        match self {
+            Step::MoveBack { from, to } => [from.parent(), to.parent()],
+            Step::Trash(path) | Step::RemoveEmptyDir(path) => [path.parent(), None],
+            Step::Restore(item) => [item.original.parent(), None],
+        }
+    }
+
+    fn item(&self) -> Option<&Path> {
+        match self {
+            Step::MoveBack { from: path, .. } | Step::Trash(path) | Step::RemoveEmptyDir(path) => {
+                Some(path)
+            }
+            Step::Restore(_) => None,
+        }
+    }
+
+    /// Where it changes something, both ways.
+    fn paths(&self) -> Vec<PathBuf> {
+        match self {
+            Step::MoveBack { from, to } => vec![from.clone(), to.clone()],
+            Step::Trash(path) | Step::RemoveEmptyDir(path) => vec![path.clone()],
+            Step::Restore(item) => vec![item.original.clone()],
+        }
+    }
+
+    fn places(&self) -> Places {
+        let [first, second] = self.parents();
+        let number = first.and_then(place::of_dir);
+        Places {
+            parents: [
+                number,
+                if first == second {
+                    number
+                } else {
+                    second.and_then(place::of_dir)
+                },
+            ],
+            item: self.item().and_then(place::of_item),
+        }
+    }
+
+    fn check(&self, places: &Places) -> io::Result<()> {
+        let [first, second] = self.parents();
+        if let Some(dir) = first {
+            place::check_dir(dir, places.parents[0])?;
+        }
+        if let Some(dir) = second.filter(|_| first != second) {
+            place::check_dir(dir, places.parents[1])?;
+        }
+        self.item()
+            .map_or(Ok(()), |path| place::check_item(path, places.item))
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -129,6 +199,8 @@ pub struct Report {
     pub moved: Vec<Rename>,
     /// The file to put the cursor on.
     pub focus: Option<PathBuf>,
+    /// Where something was moved, replaced, created or removed, with all that is below.
+    pub touched: Vec<PathBuf>,
 }
 
 impl Job {
@@ -145,8 +217,10 @@ impl Job {
             }
             Job::Trash(paths) => format!("trash {}", items(paths.len())),
             Job::Delete(paths) => format!("delete {}", items(paths.len())),
-            Job::Rename { from, to } => format!("rename {} → {}", file_name(from), file_name(to)),
-            Job::RenameAll(renames, _) => format!("rename {}", items(renames.len())),
+            Job::Rename { from, to, .. } => {
+                format!("rename {} → {}", file_name(from), file_name(to))
+            }
+            Job::RenameAll(renames, ..) => format!("rename {}", items(renames.len())),
             Job::Create { path, .. } => format!("create {}", file_name(path)),
             Job::Undo(undo) => format!("undo: {}", undo.label),
         }
@@ -157,6 +231,7 @@ impl Job {
             cancel,
             emit,
             progress: Progress::default(),
+            originals: None,
             steps: Vec::new(),
             report: Report {
                 label: self.label(),
@@ -169,37 +244,48 @@ impl Job {
                 sources,
                 dest,
                 conflict,
+                known,
             } => {
                 if mode == Mode::Copy {
                     run.progress.total =
                         sources.iter().map(|source| tree_size(source, cancel)).sum();
                 }
                 run.each(sources, |run, source| {
+                    if mode == Mode::Move {
+                        known.check(&dest)?;
+                        source.parent().map_or(Ok(()), |dir| known.check(dir))?;
+                    }
                     run.transfer(source, &dest, mode, conflict)
                 });
             }
             Job::Trash(paths) => run.each(paths, |run, path| {
-                run.steps.push(Step::Restore(trash::delete(path)?));
+                let trashed = trash::delete(path)?;
+                run.undoable(Step::Restore(trashed));
                 Ok(())
             }),
-            Job::Delete(paths) => run.each(paths, |_, path| remove(path)),
-            Job::Rename { from, to } => run.each(vec![from], |run, from| {
+            Job::Delete(paths) => run.each(paths, |run, path| {
+                remove(path)?;
+                run.report.touched.push(path.to_path_buf());
+                Ok(())
+            }),
+            Job::Rename { from, to, known } => run.each(vec![from], |run, from| {
+                known.check_all()?;
                 rename_new(from, &to)?;
                 run.report.focus = Some(to.clone());
-                run.steps.push(Step::MoveBack {
+                run.undoable(Step::MoveBack {
                     from: to.clone(),
                     to: from.to_path_buf(),
                 });
                 Ok(())
             }),
-            Job::RenameAll(renames, dir) => run.rename_all(&renames, dir),
+            Job::RenameAll(renames, dir, known) => run.rename_all(&renames, dir, &known),
             Job::Create { path, dir } => run.each(vec![path], |run, path| {
                 if dir {
                     fs::create_dir(path)?;
-                    run.steps.push(Step::RemoveEmptyDir(path.to_path_buf()));
+                    run.undoable(Step::RemoveEmptyDir(path.to_path_buf()));
                 } else {
                     fs::File::create_new(path)?;
-                    run.steps.push(Step::Trash(path.to_path_buf()));
+                    run.undoable(Step::Trash(path.to_path_buf()));
                 }
                 run.report.focus = Some(path.to_path_buf());
                 Ok(())
@@ -209,7 +295,7 @@ impl Job {
         run.report.moved = run
             .steps
             .iter()
-            .filter_map(|step| match step {
+            .filter_map(|(step, _)| match step {
                 Step::MoveBack { from, to } => Some((to.clone(), from.clone())),
                 _ => None,
             })
@@ -224,15 +310,108 @@ impl Job {
     }
 }
 
+/// A file, directory or link as it was before it was copied. A directory comes before what is in
+/// it.
+struct Original {
+    path: PathBuf,
+    is_dir: bool,
+    /// Size and time of a file. Not when anything about it changed: removing one of its hard links
+    /// counts as that too.
+    file: Option<(u64, Option<SystemTime>)>,
+    /// Of files too: one put in its place may have the same size and time.
+    number: Option<Number>,
+}
+
+impl Original {
+    fn new(path: &Path, metadata: &fs::Metadata) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            is_dir: metadata.is_dir(),
+            file: metadata
+                .is_file()
+                .then(|| (metadata.len(), metadata.modified().ok())),
+            number: place::of_any(path),
+        }
+    }
+
+    fn is_unchanged(&self) -> io::Result<bool> {
+        let now = Self::new(&self.path, &fs::symlink_metadata(&self.path)?);
+        Ok((self.is_dir, self.file, self.number) == (now.is_dir, now.file, now.number))
+    }
+}
+
+/// Removes what was copied. Nothing at all if it is not what it was, or if there is more now:
+/// that has no copy. `still` is asked about each, by its index, before any is removed and again
+/// right before it is. Fails with whether some of it is gone already.
+fn remove_originals(
+    originals: &[Original],
+    still: impl Fn(usize) -> io::Result<()>,
+) -> Result<(), (io::Error, bool)> {
+    let copied: HashSet<&Path> = originals.iter().map(|one| one.path.as_path()).collect();
+    let changed = |path: &Path| {
+        let path = path.display();
+        io::Error::other(format!("{path} was changed while it was copied"))
+    };
+    let check = || -> io::Result<()> {
+        for (index, original) in originals.iter().enumerate() {
+            still(index)?;
+            if !original.is_unchanged()? {
+                return Err(changed(&original.path));
+            }
+            if original.is_dir {
+                for entry in fs::read_dir(&original.path)? {
+                    let path = entry?.path();
+                    if !copied.contains(path.as_path()) {
+                        return Err(changed(&path));
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+    check().map_err(|error| (error, false))?;
+    for (removed, (index, original)) in originals.iter().enumerate().rev().enumerate() {
+        let path = &original.path;
+        still(index).map_err(|error| (error, removed > 0))?;
+        // Again right before, as it may have been replaced while others were removed.
+        if !original
+            .is_unchanged()
+            .map_err(|error| (error, removed > 0))?
+        {
+            return Err((changed(path), removed > 0));
+        }
+        // As it was copied, never emptying what took its place just now.
+        let result = if original.is_dir {
+            fs::remove_dir(path)
+        } else {
+            match fs::remove_file(path) {
+                // On Windows a link to a directory is removed as a directory.
+                Err(_) if cfg!(windows) && original.file.is_none() => fs::remove_dir(path),
+                other => other,
+            }
+        };
+        result.map_err(|error| (error, removed > 0))?;
+    }
+    Ok(())
+}
+
 struct Run<'a> {
     cancel: &'a AtomicBool,
     emit: &'a mut dyn FnMut(&Progress),
     progress: Progress,
-    steps: Vec<Step>,
+    /// What was copied, when that is to be removed afterwards.
+    originals: Option<Vec<Original>>,
+    steps: Vec<(Step, Places)>,
     report: Report,
 }
 
 impl Run<'_> {
+    /// Right after the change that `step` undoes.
+    fn undoable(&mut self, step: Step) {
+        self.report.touched.extend(step.paths());
+        let places = step.places();
+        self.steps.push((step, places));
+    }
     fn each(
         &mut self,
         paths: Vec<PathBuf>,
@@ -260,14 +439,17 @@ impl Run<'_> {
         }
     }
 
-    fn rename_all(&mut self, renames: &[Rename], dir: Option<PathBuf>) {
+    fn rename_all(&mut self, renames: &[Rename], dir: Option<PathBuf>, known: &Known) {
         self.report.total = renames.len();
         if self.cancel.load(Ordering::Relaxed) {
             self.report.cancelled = true;
             return;
         }
         let error = match check_links(renames) {
-            Ok(found) if dir.is_none_or(|dir| dir == found) => None,
+            Ok(found) if dir.is_none_or(|dir| dir == found) => known
+                .check_all()
+                .err()
+                .map(|error| format!("nothing renamed: {error}")),
             Ok(found) => Some(format!(
                 "nothing renamed: the files are now in {}",
                 found.display()
@@ -324,7 +506,7 @@ impl Run<'_> {
             self.rename_failed(from, &error);
             match rename_new(&partial, from) {
                 Ok(()) => self.steps.retain(
-                    |step| !matches!(step, Step::MoveBack { from, .. } if *from == partial),
+                    |(step, _)| !matches!(step, Step::MoveBack { from, .. } if *from == partial),
                 ),
                 Err(error) => self.report.errors.push(format!(
                     "{} is now called {}: {error}",
@@ -337,7 +519,7 @@ impl Run<'_> {
 
     fn rename_step(&mut self, from: &Path, to: &Path) -> io::Result<()> {
         rename_new(from, to)?;
-        self.steps.push(Step::MoveBack {
+        self.undoable(Step::MoveBack {
             from: to.to_path_buf(),
             to: from.to_path_buf(),
         });
@@ -362,7 +544,7 @@ impl Run<'_> {
         self.report.total = undo.steps.len();
         let mut left = Vec::new();
         let mut stuck: Vec<PathBuf> = Vec::new();
-        for step in undo.steps.into_iter().rev() {
+        for (step, places) in undo.steps.into_iter().rev() {
             if self.cancel.load(Ordering::Relaxed) {
                 self.report.cancelled = true;
             }
@@ -381,18 +563,20 @@ impl Run<'_> {
                 if blocked && let Step::MoveBack { to, .. } = &step {
                     stuck.push(PathBuf::from(key(to)));
                 }
-                left.push(step);
+                left.push((step, places));
                 continue;
             }
+            let same = step.check(&places);
             let (path, result) = match &step {
-                Step::Trash(path) => (path, trash::delete(path).map(drop)),
-                Step::MoveBack { from, to } => (from, self.move_new(from, to)),
-                Step::Restore(item) => (&item.original, trash::restore(item)),
-                Step::RemoveEmptyDir(path) => (path, fs::remove_dir(path)),
+                Step::Trash(path) => (path, same.and_then(|()| trash::delete(path).map(drop))),
+                Step::MoveBack { from, to } => (from, same.and_then(|()| self.move_new(from, to))),
+                Step::Restore(item) => (&item.original, same.and_then(|()| trash::restore(item))),
+                Step::RemoveEmptyDir(path) => (path, same.and_then(|()| fs::remove_dir(path))),
             };
             match result {
                 Ok(()) => {
                     self.report.done += 1;
+                    self.report.touched.extend(step.paths());
                     if let Step::MoveBack { from, to } = &step {
                         self.report.focus = Some(to.clone());
                         self.report.moved.push((from.clone(), to.clone()));
@@ -410,7 +594,7 @@ impl Run<'_> {
                     if let Step::MoveBack { to, .. } = &step {
                         stuck.push(PathBuf::from(key(to)));
                     }
-                    left.push(step);
+                    left.push((step, places));
                 }
             }
         }
@@ -462,7 +646,7 @@ impl Run<'_> {
             Mode::Copy => {
                 let partial = self.copy_partial(source, dest)?;
                 self.place(&partial, &target, replace)?;
-                self.steps.push(Step::Trash(target.clone()));
+                self.undoable(Step::Trash(target.clone()));
             }
             Mode::Move => {
                 if replace {
@@ -476,7 +660,7 @@ impl Run<'_> {
                 } else {
                     self.move_new(source, &target)?;
                 }
-                self.steps.push(Step::MoveBack {
+                self.undoable(Step::MoveBack {
                     from: target.clone(),
                     to: source.to_path_buf(),
                 });
@@ -500,10 +684,65 @@ impl Run<'_> {
         let dest = target
             .parent()
             .ok_or_else(|| invalid("no parent directory"))?;
-        let partial = self.copy_partial(source, dest)?;
-        self.place(&partial, target, replace)?;
-        remove(source).map_err(|error| {
-            self.steps.push(Step::Trash(target.to_path_buf()));
+        let parent = source.parent().map(|dir| (dir, place::of_dir(dir)));
+        self.originals = Some(Vec::new());
+        let partial = self.copy_partial(source, dest);
+        let originals = self.originals.take().unwrap_or_default();
+        self.place(&partial?, target, replace)?;
+        // Where each original was copied to, and what is there now.
+        let copies: Vec<(PathBuf, Option<Number>)> = originals
+            .iter()
+            .map(|original| {
+                let inside = original.path.strip_prefix(source).unwrap_or(Path::new(""));
+                // Joining nothing would add a separator, which follows a link.
+                let copy = if inside.as_os_str().is_empty() {
+                    target.to_path_buf()
+                } else {
+                    target.join(inside)
+                };
+                let number = place::of_any(&copy);
+                (copy, number)
+            })
+            .collect();
+        let copy_is_there = |(copy, number): &(PathBuf, Option<Number>)| {
+            exists(copy) && place::of_any(copy) == *number
+        };
+        // Removing an original is safe only while it is where it was and its copy is still there.
+        let still = |index: usize| -> io::Result<()> {
+            if let Some((dir, number)) = parent {
+                place::check_dir(dir, number)?;
+            }
+            let copy = &copies[index];
+            if !copy_is_there(copy) {
+                let copy = copy.0.display();
+                return Err(io::Error::other(format!("{copy} is not the copy any more")));
+            }
+            Ok(())
+        };
+        place::left(originals.iter().filter_map(|original| {
+            let inside = original.path.strip_prefix(source).ok()?;
+            // Joining nothing would add a separator, which follows a link.
+            let copy = if inside.as_os_str().is_empty() {
+                place::of_item(target)
+            } else {
+                place::of_item(&target.join(inside))
+            };
+            Some((original.number?, copy?))
+        }));
+        remove_originals(&originals, still).map_err(|(error, partly)| {
+            if partly {
+                self.report.touched.push(source.to_path_buf());
+            }
+            if partly || !copies.first().is_some_and(copy_is_there) {
+                self.report.touched.push(target.to_path_buf());
+                // Trashing the copy would take what is gone from the original with it, or what is
+                // in its place now.
+                let what = if partly { "only part of " } else { "" };
+                return io::Error::other(format!(
+                    "copied, but {what}the original could not be removed: {error}"
+                ));
+            }
+            self.undoable(Step::Trash(target.to_path_buf()));
             io::Error::other(format!(
                 "copied, but the original could not be removed: {error}"
             ))
@@ -554,7 +793,7 @@ impl Run<'_> {
                 )),
             });
         }
-        self.steps.push(Step::Restore(trashed));
+        self.undoable(Step::Restore(trashed));
         Ok(())
     }
 
@@ -563,6 +802,9 @@ impl Run<'_> {
             return Err(cancelled());
         }
         let metadata = fs::symlink_metadata(source)?;
+        if let Some(originals) = &mut self.originals {
+            originals.push(Original::new(source, &metadata));
+        }
         if metadata.is_symlink() {
             return copy_link(source, target);
         }
@@ -717,7 +959,7 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 
 /// The form of a path that Windows calls accept beyond 260 characters.
 #[cfg(windows)]
-fn extended(path: &Path) -> PathBuf {
+pub(super) fn extended(path: &Path) -> PathBuf {
     let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
     let mut text = absolute.into_os_string();
     let shown = text.to_string_lossy();
@@ -860,12 +1102,13 @@ pub fn create(parent: &Path, typed: &str, dir: bool) -> io::Result<Job> {
 }
 
 /// `None` if the name stays the same.
-pub fn rename(from: &Path, name: &str) -> io::Result<Option<Job>> {
+pub fn rename(from: &Path, name: &str, known: Known) -> io::Result<Option<Job>> {
     check_name(name)?;
     let to = from.with_file_name(name);
     Ok((to != from).then(|| Job::Rename {
         from: from.to_path_buf(),
         to,
+        known,
     }))
 }
 
@@ -936,6 +1179,7 @@ mod tests {
             sources: sources.to_vec(),
             dest: dest.to_path_buf(),
             conflict,
+            known: Known::default(),
         })
     }
 
@@ -1010,6 +1254,7 @@ mod tests {
         let report = run(Job::Rename {
             from: old.clone(),
             to: new.clone(),
+            known: Known::default(),
         });
         // Something new took the old name: undo must refuse, and stay available.
         fs::write(&old, "other").unwrap();
@@ -1036,7 +1281,7 @@ mod tests {
         // a and b swap, x takes the place of y, and c only changes its case.
         let renames = [("a", "b"), ("b", "a"), ("x", "y"), ("y", "z"), ("c", "C")];
         let renames = renames.map(|(from, to)| (path(from), path(to))).to_vec();
-        let report = run(Job::RenameAll(renames, None));
+        let report = run(Job::RenameAll(renames, None, Known::default()));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.done, 5);
         let expected = [("C", "c"), ("a", "b"), ("b", "a"), ("y", "x"), ("z", "y")];
@@ -1062,7 +1307,7 @@ mod tests {
             ("b/x", "b/z"),
         ];
         let renames = renames.map(|(from, to)| (path(from), path(to))).to_vec();
-        let report = run(Job::RenameAll(renames, None));
+        let report = run(Job::RenameAll(renames, None, Known::default()));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.done, 5);
         assert!(report.focus.unwrap().exists());
@@ -1106,7 +1351,7 @@ mod tests {
         let (x, y) = (format!("{a}/x"), format!("{a}/y"));
         let renames = [("a", "b"), (x.as_str(), y.as_str())];
         let renames = renames.map(|(from, to)| (path(from), path(to))).to_vec();
-        let report = run(Job::RenameAll(renames, None));
+        let report = run(Job::RenameAll(renames, None, Known::default()));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         // Someone else makes a new `a` with a `y` in it.
         fs::create_dir(path("a")).unwrap();
@@ -1132,7 +1377,7 @@ mod tests {
         fs::write(path("b/y"), "b's").unwrap();
         let renames = [("a", "b"), ("b", "a"), ("a/x", "a/y")];
         let renames = renames.map(|(from, to)| (path(from), path(to))).to_vec();
-        let report = run(Job::RenameAll(renames, None));
+        let report = run(Job::RenameAll(renames, None, Known::default()));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         // Someone else takes the temporary names the swap went through.
         let partials: Vec<_> = report
@@ -1188,15 +1433,139 @@ mod tests {
                 .status
                 .success()
         );
-        let report = run(Job::RenameAll(renames, None));
+        let report = run(Job::RenameAll(renames, None, Known::default()));
         assert_eq!((report.done, report.errors.len()), (0, 1));
         assert!(report.undo.is_none());
         assert_eq!(fs::read_to_string(path("other/x")).unwrap(), "unrelated");
         assert!(path("a").exists() && !path("b").exists());
         // Also if that is the directory they are all in.
-        let report = run(Job::RenameAll(inside, Some(planned)));
+        let report = run(Job::RenameAll(inside, Some(planned), Known::default()));
         assert_eq!((report.done, report.errors.len()), (0, 1));
         assert!(path("other/x").exists());
+    }
+
+    /// Puts a directory with other files in the place of `dir`, which moves to the returned path.
+    fn replace(dir: &Path, files: &[&str]) -> PathBuf {
+        let kept = dir.with_extension("kept");
+        // Two directories created at the same tick of the clock can't always be told apart.
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        fs::rename(dir, &kept).unwrap();
+        fs::create_dir(dir).unwrap();
+        for file in files {
+            fs::write(dir.join(file), "unrelated").unwrap();
+        }
+        kept
+    }
+
+    #[test]
+    fn undo_leaves_a_directory_that_took_the_place_of_another() {
+        let f = fixture();
+        let sub = f.from.join("sub");
+        let renamed = run(rename(&sub.join("x"), "y", Known::default())
+            .unwrap()
+            .unwrap());
+        let kept = replace(&sub, &["y"]);
+        let report = run(Job::Undo(renamed.undo.unwrap()));
+        assert_eq!((report.done, report.errors.len()), (0, 1));
+        assert_eq!(names(&sub), ["y"]);
+        // It can be undone once the directory is back.
+        fs::remove_dir_all(&sub).unwrap();
+        fs::rename(&kept, &sub).unwrap();
+        let report = run(Job::Undo(report.undo.unwrap()));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(names(&sub), ["x"]);
+
+        // The same for a directory that was itself moved.
+        let moved = transfer(Mode::Move, &[sub], &f.to, Conflict::Skip);
+        replace(&f.to.join("sub"), &["z"]);
+        let report = run(Job::Undo(moved.undo.unwrap()));
+        assert_eq!((report.done, report.errors.len()), (0, 1));
+        assert_eq!(names(&f.to.join("sub")), ["z"]);
+    }
+
+    #[test]
+    fn undo_follows_files_that_were_saved_by_replacing_them() {
+        let f = fixture();
+        let sub = f.from.join("sub");
+        let renamed = run(rename(&sub.join("x"), "y", Known::default())
+            .unwrap()
+            .unwrap());
+        fs::write(sub.join("new"), "saved").unwrap();
+        fs::rename(sub.join("new"), sub.join("y")).unwrap();
+        let report = run(Job::Undo(renamed.undo.unwrap()));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(fs::read_to_string(sub.join("x")).unwrap(), "saved");
+    }
+
+    #[test]
+    fn undo_follows_a_directory_that_was_on_another_file_system_meanwhile() {
+        let f = fixture();
+        let (sub, away) = (f.from.join("sub"), f.to.join("sub"));
+        let renamed = run(rename(&sub.join("x"), "y", Known::default())
+            .unwrap()
+            .unwrap());
+        let cancel = AtomicBool::new(false);
+        let mut there_and_back = Run {
+            cancel: &cancel,
+            emit: &mut |_| {},
+            progress: Progress::default(),
+            originals: None,
+            steps: Vec::new(),
+            report: Report::default(),
+        };
+        there_and_back.move_by_copy(&sub, &away, false).unwrap();
+        there_and_back.move_by_copy(&away, &sub, false).unwrap();
+        let report = run(Job::Undo(renamed.undo.unwrap()));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(names(&sub), ["x"]);
+
+        // What takes the place of the one that came back is still another directory.
+        let renamed = run(rename(&sub.join("x"), "y", Known::default())
+            .unwrap()
+            .unwrap());
+        there_and_back.move_by_copy(&sub, &away, false).unwrap();
+        there_and_back.move_by_copy(&away, &sub, false).unwrap();
+        replace(&sub, &["y"]);
+        let report = run(Job::Undo(renamed.undo.unwrap()));
+        assert_eq!((report.done, report.errors.len()), (0, 1));
+        assert_eq!(names(&sub), ["y"]);
+    }
+
+    #[test]
+    fn a_directory_replaced_since_it_was_listed_is_left_alone() {
+        let f = fixture();
+        let (sub, x) = (f.from.join("sub"), f.from.join("sub/x"));
+        let listed = || {
+            let mut known = Known::default();
+            for dir in [&sub, &f.to] {
+                let listing = crate::core::pane::list_shown(dir, Default::default());
+                known.add(dir, listing.unwrap().0);
+            }
+            known
+        };
+        let known = listed();
+        replace(&sub, &["x"]);
+        let move_x = |known| Job::Transfer {
+            mode: Mode::Move,
+            sources: vec![x.clone()],
+            dest: f.to.clone(),
+            conflict: Conflict::Skip,
+            known,
+        };
+        for job in [
+            rename(&x, "y", known.clone()).unwrap().unwrap(),
+            Job::RenameAll(vec![(x.clone(), sub.join("y"))], None, known.clone()),
+            move_x(known),
+        ] {
+            let report = run(job);
+            assert_eq!((report.done, report.errors.len()), (0, 1));
+            assert!(report.undo.is_none());
+        }
+        assert_eq!((names(&sub).len(), names(&f.to).len()), (1, 0));
+        // Listed again, it is the one the user means.
+        let report = run(move_x(listed()));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        assert_eq!(names(&f.to), ["x"]);
     }
 
     #[test]
@@ -1204,8 +1573,12 @@ mod tests {
         let f = fixture();
         let before = names(&f.from);
         let cancel = AtomicBool::new(true);
-        let report = Job::RenameAll(vec![(f.from.join("sub"), f.from.join("new"))], None)
-            .run(&cancel, &mut |_| {});
+        let report = Job::RenameAll(
+            vec![(f.from.join("sub"), f.from.join("new"))],
+            None,
+            Known::default(),
+        )
+        .run(&cancel, &mut |_| {});
         assert!(report.cancelled && report.undo.is_none());
         assert_eq!(names(&f.from), before);
     }
@@ -1218,7 +1591,7 @@ mod tests {
         fs::write(f.from.join("taken"), "").unwrap();
         let before = names(&f.from);
         let renames = vec![(a, f.from.join("taken")), (b, f.from.join("new"))];
-        let report = run(Job::RenameAll(renames, None));
+        let report = run(Job::RenameAll(renames, None, Known::default()));
         assert_eq!((report.done, report.errors.len()), (0, 2));
         assert_eq!(names(&f.from), before);
     }
@@ -1231,6 +1604,7 @@ mod tests {
             cancel: &cancel,
             emit: &mut |_| {},
             progress: Progress::default(),
+            originals: None,
             steps: Vec::new(),
             report: Report::default(),
         };
@@ -1238,6 +1612,109 @@ mod tests {
             .unwrap();
         assert_eq!(names(&f.to), ["sub"]);
         assert!(f.to.join("sub/x").exists() && !f.from.join("sub").exists());
+    }
+
+    #[test]
+    fn moving_across_file_systems_removes_nothing_that_has_no_copy() {
+        // What another program does as soon as the only file is copied.
+        type Change = fn(&Path) -> io::Result<()>;
+        let changes: [Change; 4] = [
+            |sub| fs::write(sub.join("new"), "unrelated"),
+            |sub| fs::write(sub.join("deep/x"), "edited"),
+            // Of the same size and time.
+            |sub| {
+                let x = sub.join("deep/x");
+                let time = fs::metadata(&x)?.modified()?;
+                fs::rename(&x, sub.with_extension("kept"))?;
+                let file = fs::File::create_new(&x)?;
+                io::Write::write_all(&mut &file, b"y")?;
+                file.set_modified(time)
+            },
+            |sub| {
+                fs::rename(sub.join("deep"), sub.with_extension("kept"))?;
+                fs::create_dir(sub.join("deep"))?;
+                fs::write(sub.join("deep/x"), "unrelated")
+            },
+        ];
+        for change in changes {
+            let f = fixture();
+            let sub = f.from.join("sub");
+            fs::create_dir(sub.join("deep")).unwrap();
+            fs::rename(sub.join("x"), sub.join("deep/x")).unwrap();
+            let mut changed = false;
+            // Not while the file is still open, which Windows doesn't allow.
+            let mut change_once = |_: &Progress| changed = changed || change(&sub).is_ok();
+            let cancel = AtomicBool::new(false);
+            let mut run = Run {
+                cancel: &cancel,
+                emit: &mut change_once,
+                progress: Progress::default(),
+                originals: None,
+                steps: Vec::new(),
+                report: Report::default(),
+            };
+            let error = run
+                .move_by_copy(&sub, &f.to.join("sub"), false)
+                .unwrap_err();
+            assert!(error.to_string().contains("changed"), "{error}");
+            assert_eq!(run.steps.len(), 1, "the copy can be undone");
+            assert!(sub.join("deep/x").exists());
+            // Not always "x": a file can be edited before its copy is complete.
+            assert!(f.to.join("sub/deep/x").exists());
+        }
+    }
+
+    #[test]
+    fn moving_across_file_systems_leaves_what_was_moved_into_another_directory() {
+        let f = fixture();
+        let (sub, kept) = (f.from.join("sub"), f.from.join("sub.kept"));
+        let mut changed = false;
+        // The same file, in a new directory by the old name. Not while the file is still open.
+        let mut change_once = |_: &Progress| {
+            changed = changed
+                || fs::rename(&sub, &kept)
+                    .and_then(|()| fs::create_dir(&sub))
+                    .and_then(|()| fs::rename(kept.join("x"), sub.join("x")))
+                    .is_ok();
+        };
+        let cancel = AtomicBool::new(false);
+        let mut run = Run {
+            cancel: &cancel,
+            emit: &mut change_once,
+            progress: Progress::default(),
+            originals: None,
+            steps: Vec::new(),
+            report: Report::default(),
+        };
+        let error = run
+            .move_by_copy(&sub.join("x"), &f.to.join("x"), false)
+            .unwrap_err();
+        assert!(error.to_string().contains("replaced"), "{error}");
+        assert!(sub.join("x").exists());
+        assert_eq!(fs::read_to_string(f.to.join("x")).unwrap(), "x");
+    }
+
+    /// As those of a git repository are.
+    #[test]
+    fn moving_across_file_systems_removes_read_only_files_and_hard_links() {
+        let f = fixture();
+        let sub = f.from.join("sub");
+        fs::hard_link(sub.join("x"), sub.join("y")).unwrap();
+        let mut permissions = fs::metadata(sub.join("x")).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(sub.join("x"), permissions).unwrap();
+        let cancel = AtomicBool::new(false);
+        let mut run = Run {
+            cancel: &cancel,
+            emit: &mut |_| {},
+            progress: Progress::default(),
+            originals: None,
+            steps: Vec::new(),
+            report: Report::default(),
+        };
+        run.move_by_copy(&sub, &f.to.join("sub"), false).unwrap();
+        assert_eq!(names(&f.to.join("sub")), ["x", "y"]);
+        assert!(!sub.exists());
     }
 
     #[test]
@@ -1251,6 +1728,7 @@ mod tests {
             sources: vec![big.clone()],
             dest: f.to.clone(),
             conflict: Conflict::Skip,
+            known: Known::default(),
         }
         .run(&cancel, &mut |_| cancel.store(true, Ordering::Relaxed));
         assert!(report.cancelled && report.undo.is_none());
@@ -1281,9 +1759,15 @@ mod tests {
             "new"
         );
 
+        let renamed = run(rename(&f.from.join("sub/x"), "y", Known::default())
+            .unwrap()
+            .unwrap());
         let report = run(Job::Trash(vec![f.from.join("sub")]));
         assert!(!f.from.join("sub").exists());
         let report = run(Job::Undo(report.undo.unwrap()));
+        assert!(report.errors.is_empty(), "{:?}", report.errors);
+        // It is the same directory again.
+        let report = run(Job::Undo(renamed.undo.unwrap()));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert!(f.from.join("sub/x").exists());
 

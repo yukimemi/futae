@@ -6,7 +6,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::pane::{Entry, ListOptions, list};
+use super::{
+    pane::{Entry, ListOptions, list_shown},
+    place::Number,
+};
 
 pub struct Row {
     pub entry: Entry,
@@ -17,6 +20,9 @@ pub struct Row {
     pub error: Option<String>,
 }
 
+/// The directories that were listed for a tree.
+pub type Listed = Vec<(PathBuf, Option<Number>)>;
+
 /// The rows below `root`, with the directories in `open` expanded, and those on the way to
 /// `reveal`.
 pub fn rows(
@@ -24,25 +30,24 @@ pub fn rows(
     open: &HashSet<PathBuf>,
     reveal: Option<&Path>,
     options: ListOptions,
-) -> io::Result<Vec<Row>> {
+) -> io::Result<(Vec<Row>, Listed)> {
     let on_the_way: HashSet<&Path> = reveal
         .into_iter()
         .flat_map(|path| path.ancestors().skip(1))
         .collect();
     let is_open = |path: &Path| open.contains(path) || on_the_way.contains(path);
     let mut rows = Vec::new();
+    let (number, entries) = list_shown(root, options)?;
+    let mut listed = vec![(root.to_path_buf(), number)];
     // What is still to be shown, the next row last.
-    let mut rest: Vec<(Entry, usize)> = list(root, options)?
-        .into_iter()
-        .rev()
-        .map(|entry| (entry, 0))
-        .collect();
+    let mut rest: Vec<(Entry, usize)> = entries.into_iter().rev().map(|entry| (entry, 0)).collect();
     while let Some((entry, depth)) = rest.pop() {
         let open = entry.is_dir && is_open(&entry.path);
         let mut error = None;
         if open {
-            match list(&entry.path, options) {
-                Ok(entries) => {
+            match list_shown(&entry.path, options) {
+                Ok((number, entries)) => {
+                    listed.push((entry.path.clone(), number));
                     rest.extend(entries.into_iter().rev().map(|entry| (entry, depth + 1)));
                 }
                 Err(e) => error = Some(e.to_string()),
@@ -55,7 +60,7 @@ pub fn rows(
             error,
         });
     }
-    Ok(rows)
+    Ok((rows, listed))
 }
 
 #[cfg(test)]
@@ -79,6 +84,7 @@ mod tests {
             let reveal = reveal.map(|path| root.join(path));
             rows(root, &open, reveal.as_deref(), ListOptions::default())
                 .unwrap()
+                .0
                 .iter()
                 .map(|row| format!("{}{}", "-".repeat(row.depth), row.entry.name))
                 .collect::<Vec<_>>()

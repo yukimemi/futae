@@ -15,13 +15,14 @@ use gpui::{Context, Task, Window};
 use tempfile::TempDir;
 
 use super::{Confirm, Filer, Level, Prompt};
-use crate::core::{items, names, ops::Job};
+use crate::core::{items, names, ops::Job, place::Known};
 
 const POLL: Duration = Duration::from_millis(300);
 const LIST: &str = "rename.txt";
 
 pub struct NameEdit {
     pub dir: TempDir,
+    known: Known,
     _watch: Task<()>,
 }
 
@@ -52,6 +53,7 @@ impl Filer {
         }
         let list = names::text(&paths)
             .and_then(|text| write_list(&text).map_err(|error| error.to_string()));
+        let directories = self.sides[self.active].pane.known();
         // Read before the editor starts, so that no save can be taken for the original.
         let (dir, file, initial) = match list {
             Ok(list) => list,
@@ -105,7 +107,11 @@ impl Filer {
                 }
             }
         });
-        self.name_edit = Some(NameEdit { dir, _watch: watch });
+        self.name_edit = Some(NameEdit {
+            dir,
+            known: directories,
+            _watch: watch,
+        });
     }
 
     fn names_saved(
@@ -152,8 +158,9 @@ impl Filer {
                 }
                 if let Some(Prompt::Confirm(Confirm::Rename { renames, .. })) = this.prompt.take() {
                     if unchanged {
-                        this.name_edit = None;
-                        this.jobs.push(Job::RenameAll(renames, None));
+                        let known = this.name_edit.take().map(|edit| edit.known);
+                        this.jobs
+                            .push(Job::RenameAll(renames, None, known.unwrap_or_default()));
                     } else {
                         this.log(
                             Level::Info,
