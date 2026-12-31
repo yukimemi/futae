@@ -89,6 +89,9 @@ enum Answer {
     Value(Value),
     /// To be queued.
     Job(Job),
+    /// A tree, and the directories it lists. Those vouch for renames and moves only once the client
+    /// has been sent the rows.
+    Tree(Value, tree::Listed),
 }
 
 struct State {
@@ -196,6 +199,17 @@ impl<W: Write> Server<W> {
     fn answer(&self, id: u64, call: Call) {
         let (result, job) = match self.call(call) {
             Ok(Answer::Value(result)) => (result, None),
+            Ok(Answer::Tree(result, listed)) => {
+                self.send(json!({ "id": id, "result": result }));
+                let known = &mut lock(&self.state).listed;
+                for (dir, number) in listed {
+                    match number {
+                        Some(number) => known.insert(dir, number),
+                        None => known.remove(&dir),
+                    };
+                }
+                return;
+            }
             Ok(Answer::Job(job)) => (json!({ "queued": true, "label": job.label() }), Some(job)),
             Err(error) => {
                 return self.send(json!({ "id": id, "error": format!("{error:#}") }));
@@ -239,9 +253,7 @@ impl<W: Write> Server<W> {
                 reveal,
                 hidden,
             } => {
-                return self
-                    .tree(&root, &open, reveal.as_deref(), hidden)
-                    .map(Answer::Value);
+                return self.tree(&root, &open, reveal.as_deref(), hidden);
             }
             Call::Create { dir, name } => ops::create(&dir, &name, false)?,
             Call::Rename { from, name } => {
@@ -316,7 +328,7 @@ impl<W: Write> Server<W> {
         open: &[PathBuf],
         reveal: Option<&Path>,
         hidden: bool,
-    ) -> Result<Value> {
+    ) -> Result<Answer> {
         let root = absolute(root);
         let open: HashSet<PathBuf> = open.iter().map(|path| absolute(path)).collect();
         let reveal = reveal.map(absolute);
@@ -326,15 +338,6 @@ impl<W: Write> Server<W> {
             reverse: false,
         };
         let (rows, listed) = tree::rows(&root, &open, reveal.as_deref(), options)?;
-        {
-            let known = &mut lock(&self.state).listed;
-            for (dir, number) in listed {
-                match number {
-                    Some(number) => known.insert(dir, number),
-                    None => known.remove(&dir),
-                };
-            }
-        }
         let cursor = reveal.and_then(|path| rows.iter().position(|row| row.entry.path == path));
         let rows: Vec<Value> = rows
             .iter()
@@ -349,7 +352,10 @@ impl<W: Write> Server<W> {
                 })
             })
             .collect();
-        Ok(json!({ "root": root.to_str(), "rows": rows, "cursor": cursor }))
+        Ok(Answer::Tree(
+            json!({ "root": root.to_str(), "rows": rows, "cursor": cursor }),
+            listed,
+        ))
     }
 
     fn report(&self, event: Event) {
