@@ -72,8 +72,8 @@ enum Call {
         paths: Vec<PathBuf>,
     },
     /// Without `conflict` nothing happens if names are taken; the reply lists them. A link in
-    /// `sources` is copied itself. Outside of Windows, with a trailing `/` it is what the link
-    /// leads to.
+    /// `sources` is copied itself. Outside of Windows, with a trailing `/` it is the directory the
+    /// link leads to.
     Transfer {
         mode: Mode,
         sources: Vec<PathBuf>,
@@ -306,9 +306,11 @@ impl<W: Write> Server<W> {
                     .iter()
                     .map(|path| match mode {
                         // Keeps a `/` at the end, by which the system follows a link.
-                        Mode::Copy => std::path::absolute(path).unwrap_or_else(|_| path.into()),
-                        // That can't be moved, only the link.
-                        Mode::Move => absolute(path),
+                        Mode::Copy if path.is_dir() => {
+                            std::path::absolute(path).unwrap_or_else(|_| path.into())
+                        }
+                        // Moving takes the link itself. A file can't have one at the end.
+                        _ => absolute(path),
                     })
                     .collect();
                 let dest = absolute(&dest);
@@ -649,27 +651,33 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let path = |name: &str| temp.path().join(name);
         fs::create_dir_all(path("real")).unwrap();
-        fs::create_dir_all(path("to")).unwrap();
         fs::write(path("real/x"), "").unwrap();
         std::os::unix::fs::symlink(path("real"), path("link")).unwrap();
         let mut client = Client::start();
-        for (mode, source, is_link) in [
-            ("copy", "link", true),
-            ("copy", "link/", false),
-            ("move", "link/", true),
+        // Each to a directory of its own, as undoing a copy needs the trash.
+        for (to, mode, source, is_link) in [
+            ("1", "copy", "link", true),
+            ("2", "copy", "link/", false),
+            ("3", "move", "link/", true),
         ] {
+            fs::create_dir(path(to)).unwrap();
             client.call(
                 "transfer",
-                json!({ "mode": mode, "sources": [path(source)], "dest": path("to") }),
+                json!({ "mode": mode, "sources": [path(source)], "dest": path(to) }),
             );
             assert_eq!(client.finished()["errors"], json!([]), "{mode} {source}");
-            assert_eq!(path("to/link").is_symlink(), is_link, "{mode} {source}");
-            assert!(path("to/link/x").exists());
+            let copy = path(to).join("link");
+            assert_eq!(copy.is_symlink(), is_link, "{mode} {source}");
+            assert!(copy.join("x").exists());
             assert!(path("real/x").exists());
-            client.call("undo", json!({}));
-            assert_eq!(client.finished()["errors"], json!([]));
-            assert!(!path("to/link").exists());
         }
+        // A file is one, whatever is at the end.
+        client.call(
+            "transfer",
+            json!({ "mode": "copy", "sources": [path("real/x/")], "dest": path("1") }),
+        );
+        assert_eq!(client.finished()["errors"], json!([]));
+        assert!(path("1/x").exists());
         client.stop();
     }
 
