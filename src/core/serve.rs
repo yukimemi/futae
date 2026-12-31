@@ -42,9 +42,10 @@ struct Request {
 enum Call {
     Hello,
     /// `root` and a row's `path` are null when they aren't valid Unicode, since JSON can't carry
-    /// them exactly. Renames and moves are refused in directories replaced since the tree was read
-    /// that was requested last, so its rows are the ones to show, even if an earlier one is
-    /// answered after it.
+    /// them exactly. Show the rows of the tree requested last, even if an earlier one is answered
+    /// after it: renames and moves are refused in directories replaced since those were read.
+    /// Which rows a request was made from isn't known, so one that crosses the answer to a tree
+    /// goes by that answer.
     Tree {
         root: PathBuf,
         #[serde(default)]
@@ -71,7 +72,8 @@ enum Call {
         paths: Vec<PathBuf>,
     },
     /// Without `conflict` nothing happens if names are taken; the reply lists them. A link in
-    /// `sources` is copied itself, or what it leads to if it has a trailing `/`.
+    /// `sources` is copied itself. Outside of Windows, with a trailing `/` it is what the link
+    /// leads to.
     Transfer {
         mode: Mode,
         sources: Vec<PathBuf>,
@@ -302,7 +304,7 @@ impl<W: Write> Server<W> {
                 let sources: Vec<_> = sources
                     .iter()
                     .map(|path| match mode {
-                        // With a `/` at the end it is what a link leads to.
+                        // Keeps a `/` at the end, by which the system follows a link.
                         Mode::Copy => std::path::absolute(path).unwrap_or_else(|_| path.into()),
                         // That can't be moved, only the link.
                         Mode::Move => absolute(path),
