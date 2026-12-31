@@ -94,8 +94,8 @@ enum Answer {
 struct State {
     /// `None` once the input has ended.
     jobs: Option<Queue>,
-    /// The requests the jobs in the queue came from, with what each job may replace.
-    requests: VecDeque<(u64, Vec<PathBuf>)>,
+    /// The requests the jobs in the queue came from.
+    requests: VecDeque<u64>,
     undo: Vec<Undo>,
     /// The directories as the trees in the client have them.
     listed: HashMap<PathBuf, Number>,
@@ -208,9 +208,8 @@ impl<W: Write> Server<W> {
         }
         self.send(json!({ "id": id, "result": result }));
         if let (Some(job), Some(jobs)) = (job, &mut state.jobs) {
-            let touches = job.touches().iter().map(|path| absolute(path)).collect();
             jobs.push(job);
-            state.requests.push_back((id, touches));
+            state.requests.push_back(id);
         }
     }
 
@@ -367,16 +366,13 @@ impl<W: Write> Server<W> {
                     jobs.finished();
                 }
                 state.undo.extend(report.undo);
-                // What was just asked for may have moved those directories or put others in their
-                // place. The client lists them again. Anything else that was replaced stays
-                // refused until it does.
-                let (request, touches) = state.requests.pop_front().unzip();
-                if report.done > 0 {
-                    let touches = touches.unwrap_or_default();
-                    state
-                        .listed
-                        .retain(|dir, _| !touches.iter().any(|path| dir.starts_with(path)));
-                }
+                // What the job did may have moved those directories or put others in their place.
+                // The client lists them again. Anything else that was replaced stays refused until
+                // it does.
+                let touched: Vec<_> = report.touched.iter().map(|path| absolute(path)).collect();
+                state
+                    .listed
+                    .retain(|dir, _| !touched.iter().any(|path| dir.starts_with(path)));
                 let moved: Vec<_> = report
                     .moved
                     .iter()
@@ -384,7 +380,7 @@ impl<W: Write> Server<W> {
                     .collect();
                 json!({
                     "event": "finished",
-                    "request": request,
+                    "request": state.requests.pop_front(),
                     "label": report.label,
                     "done": report.done,
                     "total": report.total,
@@ -481,8 +477,17 @@ mod tests {
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("x"), "unrelated").unwrap();
         // Nor does anything else done meanwhile.
-        client.call("create", json!({ "dir": root, "name": "other" }));
+        client.call("create", json!({ "dir": root, "name": "other/" }));
         assert_eq!(client.finished()["errors"], json!([]));
+        // Not even what was meant to replace it, but skipped.
+        fs::create_dir(root.join("other/sub")).unwrap();
+        fs::write(root.join("other/z"), "").unwrap();
+        let sources = [root.join("other/sub"), root.join("other/z")];
+        client.call(
+            "transfer",
+            json!({ "mode": "copy", "sources": sources, "dest": root, "conflict": "skip" }),
+        );
+        assert_eq!(client.finished()["done"], 1);
         let renames = json!({ "renames": [{ "from": sub.join("x"), "name": "y" }] });
         // Asking again doesn't make it the one that was listed.
         for _ in 0..2 {

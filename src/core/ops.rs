@@ -141,6 +141,15 @@ impl Step {
         }
     }
 
+    /// Where it changes something, both ways.
+    fn paths(&self) -> Vec<PathBuf> {
+        match self {
+            Step::MoveBack { from, to } => vec![from.clone(), to.clone()],
+            Step::Trash(path) | Step::RemoveEmptyDir(path) => vec![path.clone()],
+            Step::Restore(item) => vec![item.original.clone()],
+        }
+    }
+
     fn places(&self) -> Places {
         let [first, second] = self.parents();
         let number = first.and_then(place::of_dir);
@@ -190,6 +199,8 @@ pub struct Report {
     pub moved: Vec<Rename>,
     /// The file to put the cursor on.
     pub focus: Option<PathBuf>,
+    /// Where something was moved, replaced, created or removed, with all that is below.
+    pub touched: Vec<PathBuf>,
 }
 
 impl Job {
@@ -212,37 +223,6 @@ impl Job {
             Job::RenameAll(renames, ..) => format!("rename {}", items(renames.len())),
             Job::Create { path, .. } => format!("create {}", file_name(path)),
             Job::Undo(undo) => format!("undo: {}", undo.label),
-        }
-    }
-
-    /// What the job may put somewhere else or replace, and where it may put it.
-    pub fn touches(&self) -> Vec<PathBuf> {
-        match self {
-            Job::Transfer { sources, dest, .. } => sources
-                .iter()
-                .flat_map(|source| {
-                    [
-                        source.clone(),
-                        dest.join(source.file_name().unwrap_or_default()),
-                    ]
-                })
-                .collect(),
-            Job::Trash(paths) | Job::Delete(paths) => paths.clone(),
-            Job::Rename { from, to, .. } => vec![from.clone(), to.clone()],
-            Job::RenameAll(renames, ..) => renames
-                .iter()
-                .flat_map(|(from, to)| [from.clone(), to.clone()])
-                .collect(),
-            Job::Create { path, .. } => vec![path.clone()],
-            Job::Undo(undo) => undo
-                .steps
-                .iter()
-                .flat_map(|(step, _)| match step {
-                    Step::MoveBack { from, to } => vec![from.clone(), to.clone()],
-                    Step::Trash(path) | Step::RemoveEmptyDir(path) => vec![path.clone()],
-                    Step::Restore(item) => vec![item.original.clone()],
-                })
-                .collect(),
         }
     }
 
@@ -283,7 +263,11 @@ impl Job {
                 run.undoable(Step::Restore(trashed));
                 Ok(())
             }),
-            Job::Delete(paths) => run.each(paths, |_, path| remove(path)),
+            Job::Delete(paths) => run.each(paths, |run, path| {
+                remove(path)?;
+                run.report.touched.push(path.to_path_buf());
+                Ok(())
+            }),
             Job::Rename { from, to, known } => run.each(vec![from], |run, from| {
                 known.check_all()?;
                 rename_new(from, &to)?;
@@ -331,8 +315,8 @@ impl Job {
 struct Original {
     path: PathBuf,
     is_dir: bool,
-    /// Size and time of a file.
-    file: Option<(u64, Option<SystemTime>)>,
+    /// Size and times of a file: when it was modified, and when anything about it last changed.
+    file: Option<(u64, Option<SystemTime>, Option<i128>)>,
     /// Of files too: one put in its place may have the same size and time.
     number: Option<Number>,
 }
@@ -342,9 +326,13 @@ impl Original {
         Self {
             path: path.to_path_buf(),
             is_dir: metadata.is_dir(),
-            file: metadata
-                .is_file()
-                .then(|| (metadata.len(), metadata.modified().ok())),
+            file: metadata.is_file().then(|| {
+                (
+                    metadata.len(),
+                    metadata.modified().ok(),
+                    place::changed_at(path),
+                )
+            }),
             number: place::of_any(path),
         }
     }
@@ -381,8 +369,15 @@ fn remove_originals(originals: &[Original]) -> Result<(), (io::Error, bool)> {
     };
     check().map_err(|error| (error, false))?;
     for (removed, original) in originals.iter().rev().enumerate() {
-        // As it was copied, never emptying what took its place just now.
         let path = &original.path;
+        // Again right before, as it may have been replaced while others were removed.
+        if !original
+            .is_unchanged()
+            .map_err(|error| (error, removed > 0))?
+        {
+            return Err((changed(path), removed > 0));
+        }
+        // As it was copied, never emptying what took its place just now.
         let result = if original.is_dir {
             fs::remove_dir(path)
         } else {
@@ -410,6 +405,7 @@ struct Run<'a> {
 impl Run<'_> {
     /// Right after the change that `step` undoes.
     fn undoable(&mut self, step: Step) {
+        self.report.touched.extend(step.paths());
         let places = step.places();
         self.steps.push((step, places));
     }
@@ -577,6 +573,7 @@ impl Run<'_> {
             match result {
                 Ok(()) => {
                     self.report.done += 1;
+                    self.report.touched.extend(step.paths());
                     if let Step::MoveBack { from, to } = &step {
                         self.report.focus = Some(to.clone());
                         self.report.moved.push((from.clone(), to.clone()));
@@ -700,6 +697,9 @@ impl Run<'_> {
         }));
         remove_originals(&originals).map_err(|(error, partly)| {
             if partly {
+                self.report
+                    .touched
+                    .extend([source.to_path_buf(), target.to_path_buf()]);
                 // Trashing the copy would take what is gone from the original with it.
                 return io::Error::other(format!(
                     "copied, but only part of the original could be removed: {error}"
@@ -1579,7 +1579,7 @@ mod tests {
     fn moving_across_file_systems_removes_nothing_that_has_no_copy() {
         // What another program does as soon as the only file is copied.
         type Change = fn(&Path) -> io::Result<()>;
-        let changes: [Change; 4] = [
+        let changes: [Change; 5] = [
             |sub| fs::write(sub.join("new"), "unrelated"),
             |sub| fs::write(sub.join("deep/x"), "edited"),
             // Of the same size and time.
@@ -1588,6 +1588,14 @@ mod tests {
                 let time = fs::metadata(&x)?.modified()?;
                 fs::rename(&x, sub.with_extension("kept"))?;
                 let file = fs::File::create_new(&x)?;
+                io::Write::write_all(&mut &file, b"y")?;
+                file.set_modified(time)
+            },
+            // In place, with the same size and time.
+            |sub| {
+                let x = sub.join("deep/x");
+                let time = fs::metadata(&x)?.modified()?;
+                let file = fs::OpenOptions::new().write(true).open(&x)?;
                 io::Write::write_all(&mut &file, b"y")?;
                 file.set_modified(time)
             },
