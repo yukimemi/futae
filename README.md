@@ -75,7 +75,7 @@ Commands: `:cd DIR`, `:mkdir NAME`, `:sort name|ext|size|time` (with `!` reverse
 
 Dragging to the other pane copies; hold `Shift` when dropping to move. Dragging to other programs always offers a copy.
 
-The preview takes the place of the other pane, but `gc` and `gm` still go to that pane's directory. It reads UTF-8, UTF-16, Shift_JIS and EUC-JP text, and doesn't download files that are only online, as in OneDrive.
+The preview takes the place of the other pane, but `gc` and `gm` still go to that pane's directory. It reads UTF-8, UTF-16, Shift_JIS and EUC-JP text, and doesn't download files that are only online, as in OneDrive. Images can be JPEG, PNG, WebP, GIF, BMP, TIFF, ICO, SVG and HEIC/HEIF; HEIC needs no codec from the system.
 
 `R` opens the names in your editor, one per line. Edit them and save the file: futae lists the changes and asks before it renames. Keep one line per file; swapping names is fine, and `u` brings all of them back. The editor is `editor` from the config, or `VISUAL` or `EDITOR`, or the default program for text files. On macOS and Linux, an editor that runs in a terminal has to be started in one, for example `editor = ["wezterm", "start", "--", "nvim"]`.
 
