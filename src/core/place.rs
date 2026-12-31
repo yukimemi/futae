@@ -34,6 +34,11 @@ pub fn of_dir(path: &Path) -> Option<Number> {
     number(path, true)
 }
 
+/// Of a file, directory or link itself.
+pub fn of_any(path: &Path) -> Option<Number> {
+    number(path, false)
+}
+
 /// Of a directory or link itself. A file has none.
 pub fn of_item(path: &Path) -> Option<Number> {
     let metadata = fs::symlink_metadata(path).ok()?;

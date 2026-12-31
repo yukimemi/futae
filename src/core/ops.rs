@@ -215,6 +215,37 @@ impl Job {
         }
     }
 
+    /// What the job may put somewhere else or replace, and where it may put it.
+    pub fn touches(&self) -> Vec<PathBuf> {
+        match self {
+            Job::Transfer { sources, dest, .. } => sources
+                .iter()
+                .flat_map(|source| {
+                    [
+                        source.clone(),
+                        dest.join(source.file_name().unwrap_or_default()),
+                    ]
+                })
+                .collect(),
+            Job::Trash(paths) | Job::Delete(paths) => paths.clone(),
+            Job::Rename { from, to, .. } => vec![from.clone(), to.clone()],
+            Job::RenameAll(renames, ..) => renames
+                .iter()
+                .flat_map(|(from, to)| [from.clone(), to.clone()])
+                .collect(),
+            Job::Create { path, .. } => vec![path.clone()],
+            Job::Undo(undo) => undo
+                .steps
+                .iter()
+                .flat_map(|(step, _)| match step {
+                    Step::MoveBack { from, to } => vec![from.clone(), to.clone()],
+                    Step::Trash(path) | Step::RemoveEmptyDir(path) => vec![path.clone()],
+                    Step::Restore(item) => vec![item.original.clone()],
+                })
+                .collect(),
+        }
+    }
+
     pub fn run(self, cancel: &AtomicBool, emit: &mut dyn FnMut(&Progress)) -> Report {
         let mut run = Run {
             cancel,
@@ -302,6 +333,7 @@ struct Original {
     is_dir: bool,
     /// Size and time of a file.
     file: Option<(u64, Option<SystemTime>)>,
+    /// Of files too: one put in its place may have the same size and time.
     number: Option<Number>,
 }
 
@@ -313,7 +345,7 @@ impl Original {
             file: metadata
                 .is_file()
                 .then(|| (metadata.len(), metadata.modified().ok())),
-            number: place::of_item(path),
+            number: place::of_any(path),
         }
     }
 
@@ -324,33 +356,43 @@ impl Original {
 }
 
 /// Removes what was copied. Nothing at all if it is not what it was, or if there is more now:
-/// that has no copy.
-fn remove_originals(originals: &[Original]) -> io::Result<()> {
+/// that has no copy. Fails with whether some of it is gone already.
+fn remove_originals(originals: &[Original]) -> Result<(), (io::Error, bool)> {
     let copied: HashSet<&Path> = originals.iter().map(|one| one.path.as_path()).collect();
     let changed = |path: &Path| {
         let path = path.display();
         io::Error::other(format!("{path} was changed while it was copied"))
     };
-    for original in originals {
-        if !original.is_unchanged()? {
-            return Err(changed(&original.path));
-        }
-        if original.is_dir {
-            for entry in fs::read_dir(&original.path)? {
-                let path = entry?.path();
-                if !copied.contains(path.as_path()) {
-                    return Err(changed(&path));
+    let check = || -> io::Result<()> {
+        for original in originals {
+            if !original.is_unchanged()? {
+                return Err(changed(&original.path));
+            }
+            if original.is_dir {
+                for entry in fs::read_dir(&original.path)? {
+                    let path = entry?.path();
+                    if !copied.contains(path.as_path()) {
+                        return Err(changed(&path));
+                    }
                 }
             }
         }
-    }
-    for original in originals.iter().rev() {
-        if original.is_dir {
-            // Fails if something was put in it just now.
-            fs::remove_dir(&original.path)?;
+        Ok(())
+    };
+    check().map_err(|error| (error, false))?;
+    for (removed, original) in originals.iter().rev().enumerate() {
+        // As it was copied, never emptying what took its place just now.
+        let path = &original.path;
+        let result = if original.is_dir {
+            fs::remove_dir(path)
         } else {
-            remove(&original.path)?;
-        }
+            match fs::remove_file(path) {
+                // On Windows a link to a directory is removed as a directory.
+                Err(_) if cfg!(windows) && original.file.is_none() => fs::remove_dir(path),
+                other => other,
+            }
+        };
+        result.map_err(|error| (error, removed > 0))?;
     }
     Ok(())
 }
@@ -656,7 +698,13 @@ impl Run<'_> {
             };
             Some((original.number?, copy?))
         }));
-        remove_originals(&originals).map_err(|error| {
+        remove_originals(&originals).map_err(|(error, partly)| {
+            if partly {
+                // Trashing the copy would take what is gone from the original with it.
+                return io::Error::other(format!(
+                    "copied, but only part of the original could be removed: {error}"
+                ));
+            }
             self.undoable(Step::Trash(target.to_path_buf()));
             io::Error::other(format!(
                 "copied, but the original could not be removed: {error}"
@@ -1531,9 +1579,18 @@ mod tests {
     fn moving_across_file_systems_removes_nothing_that_has_no_copy() {
         // What another program does as soon as the only file is copied.
         type Change = fn(&Path) -> io::Result<()>;
-        let changes: [Change; 3] = [
+        let changes: [Change; 4] = [
             |sub| fs::write(sub.join("new"), "unrelated"),
             |sub| fs::write(sub.join("deep/x"), "edited"),
+            // Of the same size and time.
+            |sub| {
+                let x = sub.join("deep/x");
+                let time = fs::metadata(&x)?.modified()?;
+                fs::rename(&x, sub.with_extension("kept"))?;
+                let file = fs::File::create_new(&x)?;
+                io::Write::write_all(&mut &file, b"y")?;
+                file.set_modified(time)
+            },
             |sub| {
                 fs::rename(sub.join("deep"), sub.with_extension("kept"))?;
                 fs::create_dir(sub.join("deep"))?;

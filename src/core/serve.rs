@@ -94,8 +94,8 @@ enum Answer {
 struct State {
     /// `None` once the input has ended.
     jobs: Option<Queue>,
-    /// The requests the jobs in the queue came from.
-    requests: VecDeque<u64>,
+    /// The requests the jobs in the queue came from, with what each job may replace.
+    requests: VecDeque<(u64, Vec<PathBuf>)>,
     undo: Vec<Undo>,
     /// The directories as the trees in the client have them.
     listed: HashMap<PathBuf, Number>,
@@ -208,8 +208,9 @@ impl<W: Write> Server<W> {
         }
         self.send(json!({ "id": id, "result": result }));
         if let (Some(job), Some(jobs)) = (job, &mut state.jobs) {
+            let touches = job.touches().iter().map(|path| absolute(path)).collect();
             jobs.push(job);
-            state.requests.push_back(id);
+            state.requests.push_back((id, touches));
         }
     }
 
@@ -366,10 +367,15 @@ impl<W: Write> Server<W> {
                     jobs.finished();
                 }
                 state.undo.extend(report.undo);
-                // Directories may have moved, or be other ones by what was just asked for. The
-                // client lists them again. What was refused stays refused until it does.
+                // What was just asked for may have moved those directories or put others in their
+                // place. The client lists them again. Anything else that was replaced stays
+                // refused until it does.
+                let (request, touches) = state.requests.pop_front().unzip();
                 if report.done > 0 {
-                    state.listed.clear();
+                    let touches = touches.unwrap_or_default();
+                    state
+                        .listed
+                        .retain(|dir, _| !touches.iter().any(|path| dir.starts_with(path)));
                 }
                 let moved: Vec<_> = report
                     .moved
@@ -378,7 +384,7 @@ impl<W: Write> Server<W> {
                     .collect();
                 json!({
                     "event": "finished",
-                    "request": state.requests.pop_front(),
+                    "request": request,
                     "label": report.label,
                     "done": report.done,
                     "total": report.total,
@@ -474,6 +480,9 @@ mod tests {
         fs::rename(&sub, root.join("kept")).unwrap();
         fs::create_dir(&sub).unwrap();
         fs::write(sub.join("x"), "unrelated").unwrap();
+        // Nor does anything else done meanwhile.
+        client.call("create", json!({ "dir": root, "name": "other" }));
+        assert_eq!(client.finished()["errors"], json!([]));
         let renames = json!({ "renames": [{ "from": sub.join("x"), "name": "y" }] });
         // Asking again doesn't make it the one that was listed.
         for _ in 0..2 {
