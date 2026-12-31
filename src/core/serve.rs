@@ -6,7 +6,7 @@
 //! pairs of old and new paths, to be followed in their order. End of input cancels what is running and exits.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashSet, VecDeque},
     fs,
     io::{BufRead, Write},
     path::{Component, Path, PathBuf},
@@ -14,7 +14,7 @@ use std::{
     thread,
 };
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -175,32 +175,34 @@ pub fn run(config: Config, input: impl BufRead, output: impl Write + Send + 'sta
     Ok(read?)
 }
 
-/// A path that, with the links above it followed, is inside another of the paths without being
-/// so as spelled. Renames are ordered and undone by the spelling.
-fn inside_through_a_link(paths: &[PathBuf]) -> Option<&PathBuf> {
-    let resolved = |path: &PathBuf| match (path.parent(), path.file_name()) {
-        (Some(dir), Some(name)) => {
-            fs::canonicalize(dir).map_or_else(|_| path.clone(), |dir| dir.join(name))
-        }
-        _ => path.clone(),
+/// Renames are ordered and undone by which path is inside which, as spelled. That holds as long as
+/// there is no link anywhere below the directory they have in common.
+fn check_links(paths: &[PathBuf]) -> Result<()> {
+    let dirs: HashSet<&Path> = paths.iter().filter_map(|path| path.parent()).collect();
+    let Some(mut common) = dirs.iter().next().copied() else {
+        return Ok(());
     };
-    let resolved: Vec<_> = paths.iter().map(resolved).collect();
-    let index: HashMap<_, _> = resolved
-        .iter()
-        .enumerate()
-        .map(|(i, path)| (names::key(path), i))
-        .collect();
-    paths
-        .iter()
-        .zip(&resolved)
-        .find(|(path, resolved)| {
-            resolved.ancestors().skip(1).any(|dir| {
-                index.get(&names::key(dir)).is_some_and(|&outer| {
-                    !Path::new(&names::key(path)).starts_with(names::key(&paths[outer]))
-                })
-            })
-        })
-        .map(|(path, _)| path)
+    while !dirs.iter().all(|dir| dir.starts_with(common)) {
+        common = common
+            .parent()
+            .context("nothing renamed: the files have no directory in common")?;
+    }
+    let real = |dir: &Path| {
+        fs::canonicalize(dir).with_context(|| format!("nothing renamed: {}", dir.display()))
+    };
+    let real_common = real(common)?;
+    for dir in dirs {
+        let expected = real_common.join(dir.strip_prefix(common)?);
+        let (found, expected) = (names::key(&real(dir)?), names::key(&expected));
+        // As paths, since joining nothing leaves a separator at the end.
+        if Path::new(&found) != Path::new(&expected) {
+            anyhow::bail!(
+                "nothing renamed: {} is reached through a link; rename what is in it separately",
+                dir.display()
+            );
+        }
+    }
+    Ok(())
 }
 
 /// Also turns the `/` that editors use on Windows into `\\`.
@@ -274,12 +276,7 @@ impl<W: Write> Server<W> {
                 {
                     anyhow::bail!("nothing renamed: {} has a `..`", path.display());
                 }
-                if let Some(path) = inside_through_a_link(&paths) {
-                    anyhow::bail!(
-                        "nothing renamed: {} is inside another of them through a link",
-                        path.display()
-                    );
-                }
+                check_links(&paths)?;
                 let renames = names::plan_names(&paths, &names).map_err(anyhow::Error::msg)?;
                 if renames.is_empty() {
                     return Ok(Answer::Value(json!({ "queued": false })));
@@ -564,11 +561,12 @@ mod tests {
     }
 
     #[test]
-    fn a_rename_all_through_a_link_into_another_of_its_paths_is_refused() {
+    fn rename_all_doesnt_mix_what_is_behind_a_link_with_the_rest() {
         let temp = tempfile::tempdir().unwrap();
         let path = |name: &str| temp.path().join(name);
         fs::create_dir_all(path("deep/a")).unwrap();
         fs::write(path("deep/a/x"), "").unwrap();
+        fs::write(path("deep/a/z"), "").unwrap();
         #[cfg(unix)]
         std::os::unix::fs::symlink("deep/a", path("link")).unwrap();
         // A junction needs no privilege.
@@ -584,26 +582,28 @@ mod tests {
                 .success()
         );
         let mut client = Client::start();
-        let reply = client.call(
-            "rename_all",
-            json!({ "renames": [
-                { "from": path("deep/a"), "name": "b" },
-                { "from": path("link/x"), "name": "y" },
-            ] }),
-        );
-        assert!(reply["error"].is_string(), "{reply}");
+        for other in ["deep/a", "link"] {
+            let reply = client.call(
+                "rename_all",
+                json!({ "renames": [
+                    { "from": path(other), "name": "b" },
+                    { "from": path("link/x"), "name": "y" },
+                ] }),
+            );
+            assert!(reply["error"].is_string(), "{reply}");
+        }
         assert!(path("deep/a/x").exists());
-        // The link itself and what is through it are not inside one another as spelled either.
         let reply = client.call(
             "rename_all",
             json!({ "renames": [
-                { "from": path("link"), "name": "link2" },
-                { "from": path("link/x"), "name": "y" },
+                { "from": path("link/z"), "name": "x" },
+                { "from": path("link/x"), "name": "z" },
             ] }),
         );
         assert_eq!(reply["result"]["queued"], true, "{reply}");
         client.finished();
-        assert!(path("deep/a/y").exists() && path("link2").exists());
+        assert_eq!(client.call("undo", json!({}))["result"]["queued"], true);
+        assert_eq!(client.finished()["errors"], json!([]));
         client.stop();
     }
 }
