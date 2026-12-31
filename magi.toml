@@ -1,0 +1,18 @@
+# Repo-owned magi settings: only the verification and merge facts about futae.
+# Roster, roles and prompts stay in the machine layer.
+
+[vars]
+# Shared build cache for the verification commands. Override per machine with
+# MAGI_CACHE.
+cache = "{{ env.MAGI_CACHE | default(value='/tmp') }}"
+
+[verify]
+pre_gate = ["cargo fmt --all"]
+# The tests open their windows on gpui's test platform, so they need no display.
+e2e = ["CARGO_TARGET_DIR={{ vars.cache }}/futae-target cargo make test"]
+# What ci.yml runs, on this OS only, except for the coverage upload. The tests
+# run again, but take seconds once built.
+gate = ["CARGO_TARGET_DIR={{ vars.cache }}/futae-target cargo make check"]
+
+[merge]
+base = "main"
