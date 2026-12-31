@@ -582,7 +582,7 @@ impl Run<'_> {
         let numbers = place::all_in(source);
         let partial = self.copy_partial(source, dest)?;
         self.place(&partial, target, replace)?;
-        place::left(numbers);
+        place::left(numbers, target);
         remove(source).map_err(|error| {
             self.undoable(Step::Trash(target.to_path_buf()));
             io::Error::other(format!(
@@ -1354,18 +1354,33 @@ mod tests {
         let report = run(Job::Undo(renamed.undo.unwrap()));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(names(&sub), ["x"]);
+
+        // What takes the place of the one that came back is still another directory.
+        let renamed = run(rename(&sub.join("x"), "y", Known::default())
+            .unwrap()
+            .unwrap());
+        there_and_back.move_by_copy(&sub, &away, false).unwrap();
+        there_and_back.move_by_copy(&away, &sub, false).unwrap();
+        replace(&sub, &["y"]);
+        let report = run(Job::Undo(renamed.undo.unwrap()));
+        assert_eq!((report.done, report.errors.len()), (0, 1));
+        assert_eq!(names(&sub), ["y"]);
     }
 
     #[test]
     fn a_directory_replaced_since_it_was_listed_is_left_alone() {
         let f = fixture();
         let (sub, x) = (f.from.join("sub"), f.from.join("sub/x"));
-        let list = |dir: &Path| crate::core::pane::list(dir, Default::default()).unwrap();
+        let list = |dir: &Path| crate::core::pane::list_shown(dir, Default::default()).unwrap();
         list(&sub);
         list(&f.to);
         let mut known = Known::parents([&x]);
         known.add(&f.to);
         replace(&sub, &["x"]);
+        // A preview of the new one doesn't make the old listing about it.
+        crate::core::pane::list(&sub, Default::default()).unwrap();
+        known = Known::parents([&x]);
+        known.add(&f.to);
         let move_x = |known| Job::Transfer {
             mode: Mode::Move,
             sources: vec![x.clone()],

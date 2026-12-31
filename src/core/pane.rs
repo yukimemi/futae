@@ -39,8 +39,14 @@ pub struct ListOptions {
     pub reverse: bool,
 }
 
-pub fn list(dir: &Path, options: ListOptions) -> io::Result<Vec<Entry>> {
+/// A listing that renames and moves act on, which is what makes `dir` the one the user means.
+/// A preview is not one: a pane still showing an older listing would act on the new directory.
+pub fn list_shown(dir: &Path, options: ListOptions) -> io::Result<Vec<Entry>> {
     place::seen(dir);
+    list(dir, options)
+}
+
+pub fn list(dir: &Path, options: ListOptions) -> io::Result<Vec<Entry>> {
     let mut entries: Vec<Entry> = fs::read_dir(dir)?
         .filter_map(|entry| {
             let entry = entry.ok()?;

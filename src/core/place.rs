@@ -20,8 +20,10 @@ pub type Number = (u64, u128);
 
 /// The directories as they were last listed.
 static SEEN: LazyLock<Mutex<HashMap<PathBuf, Number>>> = LazyLock::new(Mutex::default);
-/// Those moved to another file system have a new number there, and another one once back.
-static LEFT: LazyLock<Mutex<HashSet<Number>>> = LazyLock::new(Mutex::default);
+/// Those moved to another file system have a new number there, and another one once back: the
+/// number each was copied to. Only a chain of them leads from an old number to the current one,
+/// so whatever takes the place of the copy later is still another directory.
+static WENT: LazyLock<Mutex<HashMap<Number, Number>>> = LazyLock::new(Mutex::default);
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
@@ -106,11 +108,24 @@ pub fn check_item(path: &Path, before: Option<Number>) -> io::Result<()> {
 
 fn check(path: &Path, before: Option<Number>, now: Option<Number>) -> io::Result<()> {
     match (before, now) {
-        (Some(before), Some(now)) if before != now && !lock(&LEFT).contains(&before) => {
-            Err(replaced(path))
-        }
+        (Some(before), Some(now)) if !went_to(before, now) => Err(replaced(path)),
         _ => Ok(()),
     }
+}
+
+fn went_to(mut number: Number, now: Number) -> bool {
+    let went = lock(&WENT);
+    // Each step is a copy made later, so a chain is never longer than the map.
+    for _ in 0..=went.len() {
+        if number == now {
+            return true;
+        }
+        match went.get(&number) {
+            Some(&next) => number = next,
+            None => return false,
+        }
+    }
+    false
 }
 
 fn replaced(path: &Path) -> io::Error {
@@ -139,15 +154,20 @@ pub fn moved(moves: &[(PathBuf, PathBuf)]) {
     lock(&SEEN).retain(|dir, _| !dir.ancestors().any(|dir| paths.contains(dir)));
 }
 
-/// The numbers of `path` and everything below it, which `left` takes once they are gone.
-pub fn all_in(path: &Path) -> Vec<Number> {
+/// The numbers of `root` and everything below it, by where they are in it, which `left` takes
+/// once they are copied.
+pub fn all_in(root: &Path) -> Vec<(PathBuf, Number)> {
     let mut numbers = Vec::new();
-    let mut rest = vec![path.to_path_buf()];
+    let mut rest = vec![root.to_path_buf()];
     while let Some(path) = rest.pop() {
         let Some(number) = of_item(&path) else {
             continue;
         };
-        numbers.push(number);
+        let inside = path
+            .strip_prefix(root)
+            .expect("below the root")
+            .to_path_buf();
+        numbers.push((inside, number));
         if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
             let entries = fs::read_dir(&path).into_iter().flatten().flatten();
             // The type comes from the listing itself, so files cost nothing more.
@@ -161,9 +181,13 @@ pub fn all_in(path: &Path) -> Vec<Number> {
     numbers
 }
 
-/// Something was moved to another file system by copying it.
-pub fn left(numbers: Vec<Number>) {
-    lock(&LEFT).extend(numbers);
+/// Something was moved to another file system by copying it to `copy`.
+pub fn left(numbers: Vec<(PathBuf, Number)>, copy: &Path) {
+    let went: Vec<_> = numbers
+        .into_iter()
+        .filter_map(|(inside, number)| Some((number, of_item(&copy.join(inside))?)))
+        .collect();
+    lock(&WENT).extend(went);
 }
 
 /// The directories an operation is about, as they were when the user saw what is in them.

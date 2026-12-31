@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::pane::{Entry, ListOptions, list};
+use super::pane::{Entry, ListOptions, list_shown as list};
 
 pub struct Row {
     pub entry: Entry,

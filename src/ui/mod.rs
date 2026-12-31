@@ -36,7 +36,7 @@ use crate::core::{
     keymap::{Action, Bound, Keymap, token},
     names,
     ops::{self, Conflict, Job, Mode, Report, Undo},
-    pane::{Entry, ListOptions, Pane, list},
+    pane::{Entry, ListOptions, Pane, list_shown},
     place::Known,
     search::{self, Search},
 };
@@ -406,7 +406,7 @@ impl Filer {
         let options = self.options;
         let listing = cx.background_executor().spawn({
             let dir = dir.clone();
-            async move { list(&dir, options) }
+            async move { list_shown(&dir, options) }
         });
         self.sides[side].stale = false;
         self.sides[side].loading = Some(cx.spawn(async move |this, cx| {
