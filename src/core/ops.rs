@@ -315,8 +315,9 @@ impl Job {
 struct Original {
     path: PathBuf,
     is_dir: bool,
-    /// Size and times of a file: when it was modified, and when anything about it last changed.
-    file: Option<(u64, Option<SystemTime>, Option<i128>)>,
+    /// Size and time of a file. Not when anything about it changed: removing one of its hard links
+    /// counts as that too.
+    file: Option<(u64, Option<SystemTime>)>,
     /// Of files too: one put in its place may have the same size and time.
     number: Option<Number>,
 }
@@ -326,13 +327,9 @@ impl Original {
         Self {
             path: path.to_path_buf(),
             is_dir: metadata.is_dir(),
-            file: metadata.is_file().then(|| {
-                (
-                    metadata.len(),
-                    metadata.modified().ok(),
-                    place::changed_at(path),
-                )
-            }),
+            file: metadata
+                .is_file()
+                .then(|| (metadata.len(), metadata.modified().ok())),
             number: place::of_any(path),
         }
     }
@@ -1579,7 +1576,7 @@ mod tests {
     fn moving_across_file_systems_removes_nothing_that_has_no_copy() {
         // What another program does as soon as the only file is copied.
         type Change = fn(&Path) -> io::Result<()>;
-        let changes: [Change; 5] = [
+        let changes: [Change; 4] = [
             |sub| fs::write(sub.join("new"), "unrelated"),
             |sub| fs::write(sub.join("deep/x"), "edited"),
             // Of the same size and time.
@@ -1588,14 +1585,6 @@ mod tests {
                 let time = fs::metadata(&x)?.modified()?;
                 fs::rename(&x, sub.with_extension("kept"))?;
                 let file = fs::File::create_new(&x)?;
-                io::Write::write_all(&mut &file, b"y")?;
-                file.set_modified(time)
-            },
-            // In place, with the same size and time.
-            |sub| {
-                let x = sub.join("deep/x");
-                let time = fs::metadata(&x)?.modified()?;
-                let file = fs::OpenOptions::new().write(true).open(&x)?;
                 io::Write::write_all(&mut &file, b"y")?;
                 file.set_modified(time)
             },
@@ -1638,9 +1627,10 @@ mod tests {
 
     /// As those of a git repository are.
     #[test]
-    fn moving_across_file_systems_removes_read_only_files() {
+    fn moving_across_file_systems_removes_read_only_files_and_hard_links() {
         let f = fixture();
         let sub = f.from.join("sub");
+        fs::hard_link(sub.join("x"), sub.join("y")).unwrap();
         let mut permissions = fs::metadata(sub.join("x")).unwrap().permissions();
         permissions.set_readonly(true);
         fs::set_permissions(sub.join("x"), permissions).unwrap();
@@ -1654,7 +1644,8 @@ mod tests {
             report: Report::default(),
         };
         run.move_by_copy(&sub, &f.to.join("sub"), false).unwrap();
-        assert!(f.to.join("sub/x").exists() && !sub.exists());
+        assert_eq!(names(&f.to.join("sub")), ["x", "y"]);
+        assert!(!sub.exists());
     }
 
     #[test]

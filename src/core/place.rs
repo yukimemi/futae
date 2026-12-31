@@ -39,45 +39,6 @@ pub fn of_any(path: &Path) -> Option<Number> {
     number(path, false)
 }
 
-/// When a file itself last changed, its contents or anything about it. Unlike the time it was
-/// modified, programs don't set this one back.
-#[cfg(unix)]
-pub fn changed_at(path: &Path) -> Option<i128> {
-    use std::os::unix::fs::MetadataExt;
-    let metadata = fs::symlink_metadata(path).ok()?;
-    Some(i128::from(metadata.ctime()) * 1_000_000_000 + i128::from(metadata.ctime_nsec()))
-}
-
-#[cfg(windows)]
-pub fn changed_at(path: &Path) -> Option<i128> {
-    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
-    use windows::Win32::{
-        Foundation::HANDLE,
-        Storage::FileSystem::{
-            FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_READ_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandleEx,
-        },
-    };
-
-    let file = fs::OpenOptions::new()
-        .access_mode(FILE_READ_ATTRIBUTES.0)
-        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
-        .open(super::ops::extended(path))
-        .ok()?;
-    let mut info = FILE_BASIC_INFO::default();
-    // SAFETY: the handle is open during the call, and the buffer is a `FILE_BASIC_INFO` of that size.
-    unsafe {
-        GetFileInformationByHandleEx(
-            HANDLE(file.as_raw_handle()),
-            FileBasicInfo,
-            (&raw mut info).cast(),
-            size_of::<FILE_BASIC_INFO>() as u32,
-        )
-    }
-    .ok()?;
-    Some(info.ChangeTime.into())
-}
-
 /// Of a directory or link itself. A file has none.
 pub fn of_item(path: &Path) -> Option<Number> {
     let metadata = fs::symlink_metadata(path).ok()?;

@@ -369,10 +369,11 @@ impl<W: Write> Server<W> {
                 // What the job did may have moved those directories or put others in their place.
                 // The client lists them again. Anything else that was replaced stays refused until
                 // it does.
-                let touched: Vec<_> = report.touched.iter().map(|path| absolute(path)).collect();
+                let touched: HashSet<_> =
+                    report.touched.iter().map(|path| absolute(path)).collect();
                 state
                     .listed
-                    .retain(|dir, _| !touched.iter().any(|path| dir.starts_with(path)));
+                    .retain(|dir, _| !dir.ancestors().any(|dir| touched.contains(dir)));
                 let moved: Vec<_> = report
                     .moved
                     .iter()
