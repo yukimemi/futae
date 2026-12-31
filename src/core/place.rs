@@ -9,7 +9,7 @@
 //! have to do.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     fs, io,
     path::{Path, PathBuf},
     sync::{LazyLock, Mutex, MutexGuard},
@@ -18,8 +18,6 @@ use std::{
 /// The volume, and the number of the directory or link on it.
 pub type Number = (u64, u128);
 
-/// The directories as they were last listed.
-static SEEN: LazyLock<Mutex<HashMap<PathBuf, Number>>> = LazyLock::new(Mutex::default);
 /// Those moved to another file system have a new number there, and another one once back: the
 /// number each was copied to. Only a chain of them leads from an old number to the current one,
 /// so whatever takes the place of the copy later is still another directory.
@@ -132,82 +130,21 @@ fn replaced(path: &Path) -> io::Error {
     io::Error::other(format!("{} was replaced by another one", path.display()))
 }
 
-/// To be called when a listing of `dir` is shown, with the number it had before it was read.
-pub fn seen(dir: &Path, number: Option<Number>) {
-    let mut seen = lock(&SEEN);
-    match number {
-        Some(number) => seen.insert(dir.to_path_buf(), number),
-        None => seen.remove(dir),
-    };
+/// Directories and links were moved to another file system by copying them: pairs of the old
+/// number and that of the copy.
+pub fn left(copies: impl IntoIterator<Item = (Number, Number)>) {
+    lock(&WENT).extend(copies);
 }
 
-/// Forgets the listings at paths that something was moved from or to, until the next ones.
-pub fn moved(moves: &[(PathBuf, PathBuf)]) {
-    if moves.is_empty() {
-        return;
-    }
-    let paths: HashSet<&Path> = moves
-        .iter()
-        .flat_map(|(from, to)| [from.as_path(), to.as_path()])
-        .collect();
-    lock(&SEEN).retain(|dir, _| !dir.ancestors().any(|dir| paths.contains(dir)));
-}
-
-/// The numbers of `root` and everything below it, by where they are in it, which `left` takes
-/// once they are copied.
-pub fn all_in(root: &Path) -> Vec<(PathBuf, Number)> {
-    let mut numbers = Vec::new();
-    let mut rest = vec![root.to_path_buf()];
-    while let Some(path) = rest.pop() {
-        let Some(number) = of_item(&path) else {
-            continue;
-        };
-        let inside = path
-            .strip_prefix(root)
-            .expect("below the root")
-            .to_path_buf();
-        numbers.push((inside, number));
-        if fs::symlink_metadata(&path).is_ok_and(|metadata| metadata.is_dir()) {
-            let entries = fs::read_dir(&path).into_iter().flatten().flatten();
-            // The type comes from the listing itself, so files cost nothing more.
-            rest.extend(
-                entries
-                    .filter(|entry| entry.file_type().is_ok_and(|kind| !kind.is_file()))
-                    .map(|entry| entry.path()),
-            );
-        }
-    }
-    numbers
-}
-
-/// Something was moved to another file system by copying it to `copy`.
-pub fn left(numbers: Vec<(PathBuf, Number)>, copy: &Path) {
-    let went: Vec<_> = numbers
-        .into_iter()
-        .filter_map(|(inside, number)| Some((number, of_item(&copy.join(inside))?)))
-        .collect();
-    lock(&WENT).extend(went);
-}
-
-/// The directories an operation is about, as they were when the user saw what is in them.
+/// The directories an operation is about, as they were when what is in them was listed for the
+/// user.
 #[derive(Clone, Debug, Default)]
 pub struct Known(HashMap<PathBuf, Number>);
 
 impl Known {
-    /// The directories that `paths` are in.
-    pub fn parents<'a>(paths: impl IntoIterator<Item = &'a PathBuf>) -> Self {
-        let mut known = Self::default();
-        for path in paths {
-            if let Some(dir) = path.parent() {
-                known.add(dir);
-            }
-        }
-        known
-    }
-
-    pub fn add(&mut self, dir: &Path) {
-        if !self.0.contains_key(dir)
-            && let Some(&number) = lock(&SEEN).get(dir)
+    pub fn add(&mut self, dir: &Path, number: Option<Number>) {
+        if let Some(number) = number
+            && !self.0.contains_key(dir)
         {
             self.0.insert(dir.to_path_buf(), number);
         }

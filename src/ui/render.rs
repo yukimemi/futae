@@ -249,9 +249,8 @@ impl Filer {
                         .map(|entry| entry.path.clone())
                         .collect();
                     from.clear_selection();
-                    let known = Known::parents(&sources);
-                    let dest = this.sides[side].pane.dir.clone();
-                    this.transfer(mode, sources, dest, known, cx);
+                    let known = from.known();
+                    this.transfer(mode, sources, side, known, cx);
                 }
             }))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
@@ -259,7 +258,7 @@ impl Filer {
                 this.transfer(
                     Mode::Copy,
                     paths.paths().to_vec(),
-                    this.sides[side].pane.dir.clone(),
+                    side,
                     Known::default(),
                     cx,
                 );

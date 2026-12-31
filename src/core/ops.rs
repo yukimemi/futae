@@ -6,12 +6,14 @@
 //! - Undoing a copy trashes it; nothing is deleted for good unless the job says so.
 //! - Links are never followed when deleting.
 //! - Nothing is renamed, moved or undone in a directory that took the place of the one meant.
+//! - Moving to another file system removes only what was copied, and nothing if any of it changed.
 
 use std::{
     collections::HashSet,
     fs, io,
     path::{Path, PathBuf},
     sync::atomic::{AtomicBool, AtomicU32, Ordering},
+    time::SystemTime,
 };
 
 use anyhow::Context;
@@ -218,6 +220,7 @@ impl Job {
             cancel,
             emit,
             progress: Progress::default(),
+            originals: None,
             steps: Vec::new(),
             report: Report {
                 label: self.label(),
@@ -282,7 +285,6 @@ impl Job {
                 _ => None,
             })
             .collect();
-        place::moved(&run.report.moved);
         if !run.steps.is_empty() {
             run.report.undo = Some(Undo {
                 label: run.report.label.clone(),
@@ -293,10 +295,72 @@ impl Job {
     }
 }
 
+/// A file, directory or link as it was before it was copied. A directory comes before what is in
+/// it.
+struct Original {
+    path: PathBuf,
+    is_dir: bool,
+    /// Size and time of a file.
+    file: Option<(u64, Option<SystemTime>)>,
+    number: Option<Number>,
+}
+
+impl Original {
+    fn new(path: &Path, metadata: &fs::Metadata) -> Self {
+        Self {
+            path: path.to_path_buf(),
+            is_dir: metadata.is_dir(),
+            file: metadata
+                .is_file()
+                .then(|| (metadata.len(), metadata.modified().ok())),
+            number: place::of_item(path),
+        }
+    }
+
+    fn is_unchanged(&self) -> io::Result<bool> {
+        let now = Self::new(&self.path, &fs::symlink_metadata(&self.path)?);
+        Ok((self.is_dir, self.file, self.number) == (now.is_dir, now.file, now.number))
+    }
+}
+
+/// Removes what was copied. Nothing at all if it is not what it was, or if there is more now:
+/// that has no copy.
+fn remove_originals(originals: &[Original]) -> io::Result<()> {
+    let copied: HashSet<&Path> = originals.iter().map(|one| one.path.as_path()).collect();
+    let changed = |path: &Path| {
+        let path = path.display();
+        io::Error::other(format!("{path} was changed while it was copied"))
+    };
+    for original in originals {
+        if !original.is_unchanged()? {
+            return Err(changed(&original.path));
+        }
+        if original.is_dir {
+            for entry in fs::read_dir(&original.path)? {
+                let path = entry?.path();
+                if !copied.contains(path.as_path()) {
+                    return Err(changed(&path));
+                }
+            }
+        }
+    }
+    for original in originals.iter().rev() {
+        if original.is_dir {
+            // Fails if something was put in it just now.
+            fs::remove_dir(&original.path)?;
+        } else {
+            remove(&original.path)?;
+        }
+    }
+    Ok(())
+}
+
 struct Run<'a> {
     cancel: &'a AtomicBool,
     emit: &'a mut dyn FnMut(&Progress),
     progress: Progress,
+    /// What was copied, when that is to be removed afterwards.
+    originals: Option<Vec<Original>>,
     steps: Vec<(Step, Places)>,
     report: Report,
 }
@@ -492,7 +556,6 @@ impl Run<'_> {
                 }
             }
         }
-        place::moved(&self.report.moved);
         left.reverse();
         if !left.is_empty() {
             self.report.undo = Some(Undo {
@@ -579,23 +642,26 @@ impl Run<'_> {
         let dest = target
             .parent()
             .ok_or_else(|| invalid("no parent directory"))?;
-        let numbers = place::all_in(source);
-        let (parent, item) = (source.parent(), place::of_item(source));
-        let number = parent.and_then(place::of_dir);
-        let partial = self.copy_partial(source, dest)?;
-        self.place(&partial, target, replace)?;
-        place::left(numbers, target);
-        // What took the place of the source while it was being copied is not what was copied.
-        parent
-            .map_or(Ok(()), |dir| place::check_dir(dir, number))
-            .and_then(|()| place::check_item(source, item))
-            .and_then(|()| remove(source))
-            .map_err(|error| {
-                self.undoable(Step::Trash(target.to_path_buf()));
-                io::Error::other(format!(
-                    "copied, but the original could not be removed: {error}"
-                ))
-            })
+        self.originals = Some(Vec::new());
+        let partial = self.copy_partial(source, dest);
+        let originals = self.originals.take().unwrap_or_default();
+        self.place(&partial?, target, replace)?;
+        place::left(originals.iter().filter_map(|original| {
+            let inside = original.path.strip_prefix(source).ok()?;
+            // Joining nothing would add a separator, which follows a link.
+            let copy = if inside.as_os_str().is_empty() {
+                place::of_item(target)
+            } else {
+                place::of_item(&target.join(inside))
+            };
+            Some((original.number?, copy?))
+        }));
+        remove_originals(&originals).map_err(|error| {
+            self.undoable(Step::Trash(target.to_path_buf()));
+            io::Error::other(format!(
+                "copied, but the original could not be removed: {error}"
+            ))
+        })
     }
 
     /// Copies `source` to a temporary name in `dest`, or leaves nothing behind.
@@ -651,6 +717,9 @@ impl Run<'_> {
             return Err(cancelled());
         }
         let metadata = fs::symlink_metadata(source)?;
+        if let Some(originals) = &mut self.originals {
+            originals.push(Original::new(source, &metadata));
+        }
         if metadata.is_symlink() {
             return copy_link(source, target);
         }
@@ -1353,6 +1422,7 @@ mod tests {
             cancel: &cancel,
             emit: &mut |_| {},
             progress: Progress::default(),
+            originals: None,
             steps: Vec::new(),
             report: Report::default(),
         };
@@ -1378,19 +1448,16 @@ mod tests {
     fn a_directory_replaced_since_it_was_listed_is_left_alone() {
         let f = fixture();
         let (sub, x) = (f.from.join("sub"), f.from.join("sub/x"));
-        let list = |dir: &Path| {
-            let (number, _) = crate::core::pane::list_shown(dir, Default::default()).unwrap();
-            place::seen(dir, number);
+        let listed = || {
+            let mut known = Known::default();
+            for dir in [&sub, &f.to] {
+                let listing = crate::core::pane::list_shown(dir, Default::default());
+                known.add(dir, listing.unwrap().0);
+            }
+            known
         };
-        list(&sub);
-        list(&f.to);
-        let mut known = Known::parents([&x]);
-        known.add(&f.to);
+        let known = listed();
         replace(&sub, &["x"]);
-        // A preview of the new one doesn't make the old listing about it.
-        crate::core::pane::list(&sub, Default::default()).unwrap();
-        known = Known::parents([&x]);
-        known.add(&f.to);
         let move_x = |known| Job::Transfer {
             mode: Mode::Move,
             sources: vec![x.clone()],
@@ -1409,8 +1476,7 @@ mod tests {
         }
         assert_eq!((names(&sub).len(), names(&f.to).len()), (1, 0));
         // Listed again, it is the one the user means.
-        list(&sub);
-        let report = run(move_x(Known::parents([&x])));
+        let report = run(move_x(listed()));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(names(&f.to), ["x"]);
     }
@@ -1451,6 +1517,7 @@ mod tests {
             cancel: &cancel,
             emit: &mut |_| {},
             progress: Progress::default(),
+            originals: None,
             steps: Vec::new(),
             report: Report::default(),
         };
@@ -1461,32 +1528,68 @@ mod tests {
     }
 
     #[test]
-    fn moving_across_file_systems_leaves_what_took_the_place_of_the_source() {
+    fn moving_across_file_systems_removes_nothing_that_has_no_copy() {
+        // What another program does as soon as the only file is copied.
+        type Change = fn(&Path) -> io::Result<()>;
+        let changes: [Change; 3] = [
+            |sub| fs::write(sub.join("new"), "unrelated"),
+            |sub| fs::write(sub.join("deep/x"), "edited"),
+            |sub| {
+                fs::rename(sub.join("deep"), sub.with_extension("kept"))?;
+                fs::create_dir(sub.join("deep"))?;
+                fs::write(sub.join("deep/x"), "unrelated")
+            },
+        ];
+        for change in changes {
+            let f = fixture();
+            let sub = f.from.join("sub");
+            fs::create_dir(sub.join("deep")).unwrap();
+            fs::rename(sub.join("x"), sub.join("deep/x")).unwrap();
+            let mut changed = false;
+            // Not while the file is still open, which Windows doesn't allow.
+            let mut change_once = |_: &Progress| changed = changed || change(&sub).is_ok();
+            let cancel = AtomicBool::new(false);
+            let mut run = Run {
+                cancel: &cancel,
+                emit: &mut change_once,
+                progress: Progress::default(),
+                originals: None,
+                steps: Vec::new(),
+                report: Report::default(),
+            };
+            let error = run
+                .move_by_copy(&sub, &f.to.join("sub"), false)
+                .unwrap_err();
+            assert!(error.to_string().contains("changed"), "{error}");
+            assert_eq!(run.steps.len(), 1, "the copy can be undone");
+            assert!(sub.join("deep/x").exists());
+            assert_eq!(
+                fs::read_to_string(f.to.join("sub/deep/x")).unwrap(),
+                "x",
+                "the copy is complete"
+            );
+        }
+    }
+
+    /// As those of a git repository are.
+    #[test]
+    fn moving_across_file_systems_removes_read_only_files() {
         let f = fixture();
         let sub = f.from.join("sub");
-        let mut replaced = false;
-        let mut replace_once = |_: &Progress| {
-            // Not while the file is still open, which Windows doesn't allow.
-            if !replaced && fs::rename(&sub, sub.with_extension("kept")).is_ok() {
-                fs::create_dir(&sub).unwrap();
-                fs::write(sub.join("x"), "unrelated").unwrap();
-                replaced = true;
-            }
-        };
+        let mut permissions = fs::metadata(sub.join("x")).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(sub.join("x"), permissions).unwrap();
         let cancel = AtomicBool::new(false);
         let mut run = Run {
             cancel: &cancel,
-            emit: &mut replace_once,
+            emit: &mut |_| {},
             progress: Progress::default(),
+            originals: None,
             steps: Vec::new(),
             report: Report::default(),
         };
-        let error = run
-            .move_by_copy(&sub.join("x"), &f.to.join("x"), false)
-            .unwrap_err();
-        assert!(error.to_string().contains("replaced"), "{error}");
-        assert_eq!(fs::read_to_string(sub.join("x")).unwrap(), "unrelated");
-        assert_eq!(fs::read_to_string(f.to.join("x")).unwrap(), "x");
+        run.move_by_copy(&sub, &f.to.join("sub"), false).unwrap();
+        assert!(f.to.join("sub/x").exists() && !sub.exists());
     }
 
     #[test]

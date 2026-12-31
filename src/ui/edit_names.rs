@@ -53,7 +53,7 @@ impl Filer {
         }
         let list = names::text(&paths)
             .and_then(|text| write_list(&text).map_err(|error| error.to_string()));
-        let directories = Known::parents(&paths);
+        let directories = self.sides[self.active].pane.known();
         // Read before the editor starts, so that no save can be taken for the original.
         let (dir, file, initial) = match list {
             Ok(list) => list,

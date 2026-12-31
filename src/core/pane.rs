@@ -11,7 +11,7 @@ use std::{
 
 use serde::Deserialize;
 
-use super::place::{self, Number};
+use super::place::{self, Known, Number};
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -40,9 +40,6 @@ pub struct ListOptions {
 }
 
 /// A listing that renames and moves will act on, with the number `dir` had before it was read.
-/// Only once it is shown is that passed to `place::seen`, making `dir` the one the user means.
-/// A preview or a listing thrown away doesn't: a pane still showing an older listing would act
-/// on the new directory.
 pub fn list_shown(dir: &Path, options: ListOptions) -> io::Result<(Option<Number>, Vec<Entry>)> {
     let number = place::of_dir(dir);
     Ok((number, list(dir, options)?))
@@ -113,6 +110,8 @@ pub fn is_hidden(name: &str, _: &fs::Metadata) -> bool {
 
 pub struct Pane {
     pub dir: PathBuf,
+    /// Of `dir` as it was when `entries` were read.
+    pub number: Option<Number>,
     pub entries: Vec<Entry>,
     pub cursor: usize,
     pub marks: HashSet<usize>,
@@ -125,6 +124,7 @@ impl Pane {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
+            number: None,
             entries: Vec::new(),
             cursor: 0,
             marks: HashSet::new(),
@@ -167,6 +167,13 @@ impl Pane {
         self.visual_anchor = None;
         self.dir = dir;
         self.entries = entries;
+    }
+
+    /// The directory the entries are in, for an operation on them.
+    pub fn known(&self) -> Known {
+        let mut known = Known::default();
+        known.add(&self.dir, self.number);
+        known
     }
 
     pub fn current(&self) -> Option<&Entry> {

@@ -6,7 +6,7 @@
 //! pairs of old and new paths, to be followed in their order. End of input cancels what is running and exits.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     io::{BufRead, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -23,7 +23,7 @@ use super::{
     names,
     ops::{self, Conflict, Job, Mode, Undo},
     pane::ListOptions,
-    place::Known,
+    place::{Known, Number},
     tree,
 };
 
@@ -97,6 +97,8 @@ struct State {
     /// The requests the jobs in the queue came from.
     requests: VecDeque<u64>,
     undo: Vec<Undo>,
+    /// The directories as the trees in the client have them.
+    listed: HashMap<PathBuf, Number>,
 }
 
 struct Server<W> {
@@ -119,6 +121,7 @@ pub fn run(config: Config, input: impl BufRead, output: impl Write + Send + 'sta
             jobs: Some(jobs),
             requests: VecDeque::new(),
             undo: Vec::new(),
+            listed: HashMap::new(),
         }),
         output: Mutex::new(output),
     });
@@ -210,6 +213,16 @@ impl<W: Write> Server<W> {
         }
     }
 
+    /// Of the directories that `paths` are in.
+    fn known<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) -> Known {
+        let listed = &lock(&self.state).listed;
+        let mut known = Known::default();
+        for dir in paths.into_iter().filter_map(|path| path.parent()) {
+            known.add(dir, listed.get(dir).copied());
+        }
+        known
+    }
+
     fn call(&self, call: Call) -> Result<Answer> {
         let job = match call {
             Call::Hello => {
@@ -234,7 +247,7 @@ impl<W: Write> Server<W> {
             Call::Rename { from, name } => {
                 // Spelled as the tree listed it, or the directory it is in is not recognised.
                 let from = absolute(&from);
-                match ops::rename(&from, &name, Known::parents([&from]))? {
+                match ops::rename(&from, &name, self.known([&from]))? {
                     Some(job) => job,
                     None => return Ok(Answer::Value(json!({ "queued": false }))),
                 }
@@ -257,7 +270,7 @@ impl<W: Write> Server<W> {
                 }
                 // Answered now; the job checks again when it runs, as the tree may change meanwhile.
                 let dir = ops::check_links(&renames)?;
-                Job::RenameAll(renames, Some(dir), Known::parents(&paths))
+                Job::RenameAll(renames, Some(dir), self.known(&paths))
             }
             Call::Trash { paths } => Job::Trash(paths),
             Call::Transfer {
@@ -274,8 +287,8 @@ impl<W: Write> Server<W> {
                         return Ok(Answer::Value(json!({ "queued": false, "taken": taken })));
                     }
                 }
-                let mut known = Known::parents(&sources);
-                known.add(&dest);
+                let mut known = self.known(&sources);
+                known.add(&dest, lock(&self.state).listed.get(&dest).copied());
                 Job::Transfer {
                     mode,
                     sources,
@@ -312,7 +325,16 @@ impl<W: Write> Server<W> {
             sort: self.config.sort,
             reverse: false,
         };
-        let rows = tree::rows(&root, &open, reveal.as_deref(), options)?;
+        let (rows, listed) = tree::rows(&root, &open, reveal.as_deref(), options)?;
+        {
+            let known = &mut lock(&self.state).listed;
+            for (dir, number) in listed {
+                match number {
+                    Some(number) => known.insert(dir, number),
+                    None => known.remove(&dir),
+                };
+            }
+        }
         let cursor = reveal.and_then(|path| rows.iter().position(|row| row.entry.path == path));
         let rows: Vec<Value> = rows
             .iter()
@@ -344,6 +366,11 @@ impl<W: Write> Server<W> {
                     jobs.finished();
                 }
                 state.undo.extend(report.undo);
+                // Directories may have moved, or be other ones by what was just asked for. The
+                // client lists them again. What was refused stays refused until it does.
+                if report.done > 0 {
+                    state.listed.clear();
+                }
                 let moved: Vec<_> = report
                     .moved
                     .iter()
@@ -434,6 +461,42 @@ mod tests {
     fn undone(moved: &Value) -> Value {
         let moved = moved.as_array().unwrap().iter().rev();
         moved.map(|pair| json!([pair[1], pair[0]])).collect()
+    }
+
+    #[test]
+    fn a_directory_replaced_since_the_client_listed_it_is_left_alone() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, sub) = (temp.path(), temp.path().join("sub"));
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("x"), "").unwrap();
+        let mut client = Client::start();
+        client.call("tree", json!({ "root": root, "open": [&sub] }));
+        fs::rename(&sub, root.join("kept")).unwrap();
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("x"), "unrelated").unwrap();
+        let renames = json!({ "renames": [{ "from": sub.join("x"), "name": "y" }] });
+        // Asking again doesn't make it the one that was listed.
+        for _ in 0..2 {
+            client.call("rename_all", renames.clone());
+            assert_eq!(client.finished()["errors"].as_array().unwrap().len(), 1);
+            assert!(sub.join("x").exists());
+        }
+        client.call("tree", json!({ "root": root, "open": [&sub] }));
+        client.call("rename_all", renames);
+        assert_eq!(client.finished()["errors"], json!([]));
+        assert!(sub.join("y").exists());
+
+        // The client may replace it itself.
+        client.call("tree", json!({ "root": root, "open": [&sub] }));
+        client.call("rename", json!({ "from": &sub, "name": "old" }));
+        client.finished();
+        client.call("create", json!({ "dir": root, "name": "sub/" }));
+        client.finished();
+        client.call("create", json!({ "dir": &sub, "name": "a" }));
+        client.finished();
+        client.call("rename", json!({ "from": sub.join("a"), "name": "b" }));
+        assert_eq!(client.finished()["errors"], json!([]));
+        client.stop();
     }
 
     #[test]

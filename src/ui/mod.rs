@@ -37,7 +37,7 @@ use crate::core::{
     names,
     ops::{self, Conflict, Job, Mode, Report, Undo},
     pane::{Entry, ListOptions, Pane, list_shown},
-    place::{self, Known, Number},
+    place::{Known, Number},
     search::{self, Search},
 };
 use edit_names::NameEdit;
@@ -436,10 +436,10 @@ impl Filer {
                 this.refresh_pending = true;
             }
             Ok((number, entries)) => {
-                place::seen(&dir, number);
                 let moved = dir != this.pane.dir;
                 let cursor = this.pane.cursor;
                 this.pane.set_listing(dir, entries, focus.as_deref());
+                this.pane.number = number;
                 let reveal = moved || cursor != this.pane.cursor || focus.is_some();
                 #[cfg(windows)]
                 if moved {
@@ -652,7 +652,7 @@ impl Filer {
                         name.rfind('.').filter(|&dot| dot > 0)
                     };
                     let cursor = cursor.unwrap_or(name.len());
-                    let known = Known::parents([&path]);
+                    let known = pane.known();
                     self.open_prompt(TextPrompt::Rename(path, known), name, cursor, window, cx);
                 }
             }
@@ -725,7 +725,7 @@ impl Filer {
             format!("{verb} {}; p pastes", items(paths.len())),
             cx,
         );
-        let known = Known::parents(&paths);
+        let known = self.sides[self.active].pane.known();
         self.register = Some(Register { mode, paths, known });
     }
 
@@ -740,30 +740,31 @@ impl Filer {
         if mode == Mode::Move {
             self.register = None;
         }
-        let dest = self.sides[self.active].pane.dir.clone();
-        self.transfer(mode, sources, dest, known, cx);
+        self.transfer(mode, sources, self.active, known, cx);
     }
 
     fn send_to_other(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let sources = self.take_targets();
-        let known = Known::parents(&sources);
-        let dest = self.sides[1 - self.active].pane.dir.clone();
-        self.transfer(mode, sources, dest, known, cx);
+        let known = self.sides[self.active].pane.known();
+        self.transfer(mode, sources, 1 - self.active, known, cx);
     }
 
-    /// Starts copying or moving, after asking about names that are taken.
+    /// Starts copying or moving into the directory of `side`, after asking about names that are
+    /// taken.
     fn transfer(
         &mut self,
         mode: Mode,
         sources: Vec<PathBuf>,
-        dest: PathBuf,
+        side: usize,
         mut known: Known,
         cx: &mut Context<Self>,
     ) {
         if sources.is_empty() {
             return;
         }
-        known.add(&dest);
+        let pane = &self.sides[side].pane;
+        let dest = pane.dir.clone();
+        known.add(&dest, pane.number);
         let check = cx.background_executor().spawn(async move {
             let conflicts = ops::taken(&sources, &dest);
             (sources, dest, conflicts)
