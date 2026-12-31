@@ -105,7 +105,7 @@ struct State {
     /// The requests the jobs in the queue came from.
     requests: VecDeque<u64>,
     undo: Vec<Undo>,
-    /// The directories as the trees in the client have them, with the `order` of the request.
+    /// The latest answered tree request per directory, with its number if still known.
     listed: HashMap<PathBuf, (u64, Option<Number>)>,
 }
 
@@ -207,19 +207,7 @@ impl<W: Write> Server<W> {
     fn answer(&self, order: u64, id: u64, call: Call) {
         let (result, job) = match self.call(call) {
             Ok(Answer::Value(result)) => (result, None),
-            Ok(Answer::Tree(result, listed)) => {
-                // Held until they are noted, so that no request made for these rows comes before.
-                let mut state = lock(&self.state);
-                self.send(json!({ "id": id, "result": result }));
-                for (dir, number) in listed {
-                    let known = state.listed.entry(dir).or_insert((order, number));
-                    // Trees are read at the same time, and an earlier one can come later.
-                    if known.0 <= order {
-                        *known = (order, number);
-                    }
-                }
-                return;
-            }
+            Ok(Answer::Tree(result, listed)) => return self.send_tree(order, id, result, listed),
             Ok(Answer::Job(job)) => (json!({ "queued": true, "label": job.label() }), Some(job)),
             Err(error) => {
                 return self.send(json!({ "id": id, "error": format!("{error:#}") }));
@@ -234,6 +222,19 @@ impl<W: Write> Server<W> {
         if let (Some(job), Some(jobs)) = (job, &mut state.jobs) {
             jobs.push(job);
             state.requests.push_back(id);
+        }
+    }
+
+    fn send_tree(&self, order: u64, id: u64, result: Value, listed: tree::Listed) {
+        // Held until they are noted, so that no request made for these rows comes before.
+        let mut state = lock(&self.state);
+        self.send(json!({ "id": id, "result": result }));
+        for (dir, number) in listed {
+            let known = state.listed.entry(dir).or_insert((order, number));
+            // Trees are read at the same time, and an earlier one can come later.
+            if known.0 <= order {
+                *known = (order, number);
+            }
         }
     }
 
@@ -392,13 +393,14 @@ impl<W: Write> Server<W> {
                 }
                 state.undo.extend(report.undo);
                 // What the job did may have moved those directories or put others in their place.
-                // The client lists them again. Anything else that was replaced stays refused until
-                // it does.
+                // Clear their numbers, but keep their order so a late older tree can't restore them.
                 let touched: HashSet<_> =
                     report.touched.iter().map(|path| absolute(path)).collect();
-                state
-                    .listed
-                    .retain(|dir, _| !dir.ancestors().any(|dir| touched.contains(dir)));
+                for (dir, (_, number)) in &mut state.listed {
+                    if number.is_some() && dir.ancestors().any(|dir| touched.contains(dir)) {
+                        *number = None;
+                    }
+                }
                 let moved: Vec<_> = report
                     .moved
                     .iter()
@@ -574,6 +576,71 @@ mod tests {
         assert!(check().is_err(), "the client shows the rows of the other");
         tree(3);
         assert!(check().is_ok());
+    }
+
+    #[test]
+    fn a_late_older_tree_cannot_restore_numbers_cleared_by_jobs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let sub = root.join("sub");
+        let x = sub.join("x");
+        fs::create_dir(&sub).unwrap();
+        fs::write(&x, "old").unwrap();
+        let server = Server {
+            config: Config::default(),
+            state: Mutex::new(State {
+                jobs: None,
+                requests: VecDeque::new(),
+                undo: Vec::new(),
+                listed: HashMap::new(),
+            }),
+            output: Mutex::new(io::sink()),
+        };
+        // Read the first tree now, but hold back its reply.
+        let Answer::Tree(result, listed) = server
+            .tree(root, std::slice::from_ref(&sub), None, false)
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        server.answer(
+            2,
+            2,
+            Call::Tree {
+                root: root.into(),
+                open: vec![sub.clone()],
+                reveal: None,
+                hidden: false,
+            },
+        );
+        let finish = |call| {
+            let Answer::Job(job) = server.call(call).unwrap() else {
+                unreachable!();
+            };
+            let report = job.run(&Default::default(), &mut |_| {});
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            server.report(Event::Finished(report));
+        };
+        finish(Call::Rename {
+            from: sub.clone(),
+            name: "kept".into(),
+        });
+        finish(Call::Create {
+            dir: root.into(),
+            name: "sub/".into(),
+        });
+        finish(Call::Create {
+            dir: sub.clone(),
+            name: "x".into(),
+        });
+
+        server.send_tree(1, 1, result, listed);
+        finish(Call::Rename {
+            from: x,
+            name: "y".into(),
+        });
+        assert!(sub.join("y").is_file());
+        assert_eq!(fs::read(root.join("kept/x")).unwrap(), b"old");
     }
 
     #[cfg(unix)]
