@@ -23,6 +23,7 @@ use super::{
     names,
     ops::{self, Conflict, Job, Mode, Undo},
     pane::ListOptions,
+    place::Known,
     tree,
 };
 
@@ -230,10 +231,12 @@ impl<W: Write> Server<W> {
                     .map(Answer::Value);
             }
             Call::Create { dir, name } => ops::create(&dir, &name, false)?,
-            Call::Rename { from, name } => match ops::rename(&from, &name)? {
-                Some(job) => job,
-                None => return Ok(Answer::Value(json!({ "queued": false }))),
-            },
+            Call::Rename { from, name } => {
+                match ops::rename(&from, &name, Known::parents([&from]))? {
+                    Some(job) => job,
+                    None => return Ok(Answer::Value(json!({ "queued": false }))),
+                }
+            }
             Call::RenameAll { renames } => {
                 let (paths, names): (Vec<_>, Vec<_>) = renames
                     .into_iter()
@@ -252,7 +255,7 @@ impl<W: Write> Server<W> {
                 }
                 // Answered now; the job checks again when it runs, as the tree may change meanwhile.
                 let dir = ops::check_links(&renames)?;
-                Job::RenameAll(renames, Some(dir))
+                Job::RenameAll(renames, Some(dir), Known::parents(&paths))
             }
             Call::Trash { paths } => Job::Trash(paths),
             Call::Transfer {
@@ -267,11 +270,14 @@ impl<W: Write> Server<W> {
                         return Ok(Answer::Value(json!({ "queued": false, "taken": taken })));
                     }
                 }
+                let mut known = Known::parents(&sources);
+                known.add(&dest);
                 Job::Transfer {
                     mode,
                     sources,
                     dest,
                     conflict: conflict.unwrap_or(Conflict::Skip),
+                    known,
                 }
             }
             Call::Undo => match lock(&self.state).undo.pop() {

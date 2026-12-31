@@ -7,7 +7,9 @@ use gpui::{
 };
 
 use super::{Confirm, Filer, LOG_LINES, MenuOf, Prompt, theme};
-use crate::core::{config::Config, human_size, keymap::Action, names::Rename, ops::Mode};
+use crate::core::{
+    config::Config, human_size, keymap::Action, names::Rename, ops::Mode, place::Known,
+};
 
 /// A row being dragged. The files are looked up when the drag needs them.
 #[derive(Clone, Copy)]
@@ -241,13 +243,15 @@ impl Filer {
                         Mode::Copy
                     };
                     let from = &mut this.sides[drag.side].pane;
-                    let sources = from
+                    let sources: Vec<_> = from
                         .targets_at(drag.ix)
                         .into_iter()
                         .map(|entry| entry.path.clone())
                         .collect();
                     from.clear_selection();
-                    this.transfer(mode, sources, this.sides[side].pane.dir.clone(), cx);
+                    let known = Known::parents(&sources);
+                    let dest = this.sides[side].pane.dir.clone();
+                    this.transfer(mode, sources, dest, known, cx);
                 }
             }))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
@@ -256,6 +260,7 @@ impl Filer {
                     Mode::Copy,
                     paths.paths().to_vec(),
                     this.sides[side].pane.dir.clone(),
+                    Known::default(),
                     cx,
                 );
             }))

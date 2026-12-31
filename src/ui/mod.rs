@@ -37,6 +37,7 @@ use crate::core::{
     names,
     ops::{self, Conflict, Job, Mode, Report, Undo},
     pane::{Entry, ListOptions, Pane, list},
+    place::Known,
     search::{self, Search},
 };
 use edit_names::NameEdit;
@@ -61,6 +62,7 @@ struct Side {
 struct Register {
     mode: Mode,
     paths: HashSet<PathBuf>,
+    known: Known,
 }
 
 /// What the Explorer menu is about.
@@ -91,7 +93,7 @@ enum TextPrompt {
         origin: usize,
     },
     Command,
-    Rename(PathBuf),
+    Rename(PathBuf, Known),
     Create(PathBuf),
 }
 
@@ -100,7 +102,7 @@ impl TextPrompt {
         match self {
             Self::Search { .. } => "/",
             Self::Command => ":",
-            Self::Rename(_) => "rename: ",
+            Self::Rename(..) => "rename: ",
             Self::Create(_) => "create (end with / for a directory): ",
         }
     }
@@ -118,6 +120,7 @@ enum Confirm {
         sources: Vec<PathBuf>,
         dest: PathBuf,
         conflicts: Vec<String>,
+        known: Known,
     },
 }
 
@@ -648,7 +651,8 @@ impl Filer {
                         name.rfind('.').filter(|&dot| dot > 0)
                     };
                     let cursor = cursor.unwrap_or(name.len());
-                    self.open_prompt(TextPrompt::Rename(path), name, cursor, window, cx);
+                    let known = Known::parents([&path]);
+                    self.open_prompt(TextPrompt::Rename(path, known), name, cursor, window, cx);
                 }
             }
             Action::Create => {
@@ -720,7 +724,8 @@ impl Filer {
             format!("{verb} {}; p pastes", items(paths.len())),
             cx,
         );
-        self.register = Some(Register { mode, paths });
+        let known = Known::parents(&paths);
+        self.register = Some(Register { mode, paths, known });
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
@@ -728,23 +733,21 @@ impl Filer {
             self.log(Level::Info, "nothing to paste; yy copies and dd cuts", cx);
             return;
         };
-        let mode = register.mode;
+        let (mode, known) = (register.mode, register.known.clone());
         let mut sources: Vec<_> = register.paths.iter().cloned().collect();
         sources.sort();
         if mode == Mode::Move {
             self.register = None;
         }
-        self.transfer(mode, sources, self.sides[self.active].pane.dir.clone(), cx);
+        let dest = self.sides[self.active].pane.dir.clone();
+        self.transfer(mode, sources, dest, known, cx);
     }
 
     fn send_to_other(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let sources = self.take_targets();
-        self.transfer(
-            mode,
-            sources,
-            self.sides[1 - self.active].pane.dir.clone(),
-            cx,
-        );
+        let known = Known::parents(&sources);
+        let dest = self.sides[1 - self.active].pane.dir.clone();
+        self.transfer(mode, sources, dest, known, cx);
     }
 
     /// Starts copying or moving, after asking about names that are taken.
@@ -753,11 +756,13 @@ impl Filer {
         mode: Mode,
         sources: Vec<PathBuf>,
         dest: PathBuf,
+        mut known: Known,
         cx: &mut Context<Self>,
     ) {
         if sources.is_empty() {
             return;
         }
+        known.add(&dest);
         let check = cx.background_executor().spawn(async move {
             let conflicts = ops::taken(&sources, &dest);
             (sources, dest, conflicts)
@@ -771,6 +776,7 @@ impl Filer {
                         sources,
                         dest,
                         conflict: Conflict::Skip,
+                        known,
                     });
                 } else if this.prompt.is_some() {
                     this.log(
@@ -784,6 +790,7 @@ impl Filer {
                         sources,
                         dest,
                         conflicts,
+                        known,
                     }));
                 }
                 cx.notify();
@@ -810,6 +817,7 @@ impl Filer {
                     mode,
                     sources,
                     dest,
+                    known,
                     ..
                 },
                 "s" | "r" | "b",
@@ -824,6 +832,7 @@ impl Filer {
                     sources,
                     dest,
                     conflict,
+                    known,
                 })
             }
             (confirm, _) => {
@@ -892,10 +901,12 @@ impl Filer {
             (_, None) => {}
             (TextPrompt::Search { .. }, Some(_)) => {}
             (TextPrompt::Command, Some(line)) => self.command(line, cx),
-            (TextPrompt::Rename(from), Some(name)) => match ops::rename(&from, name) {
-                Ok(job) => job.into_iter().for_each(|job| self.jobs.push(job)),
-                Err(error) => self.log(Level::Error, format!("{name:?}: {error}"), cx),
-            },
+            (TextPrompt::Rename(from, known), Some(name)) => {
+                match ops::rename(&from, name, known) {
+                    Ok(job) => job.into_iter().for_each(|job| self.jobs.push(job)),
+                    Err(error) => self.log(Level::Error, format!("{name:?}: {error}"), cx),
+                }
+            }
             (TextPrompt::Create(dir), Some(typed)) => self.create(&dir, typed, false, cx),
         }
     }

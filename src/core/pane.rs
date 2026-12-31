@@ -11,6 +11,8 @@ use std::{
 
 use serde::Deserialize;
 
+use super::place;
+
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub name: Arc<str>,
@@ -38,6 +40,7 @@ pub struct ListOptions {
 }
 
 pub fn list(dir: &Path, options: ListOptions) -> io::Result<Vec<Entry>> {
+    place::seen(dir);
     let mut entries: Vec<Entry> = fs::read_dir(dir)?
         .filter_map(|entry| {
             let entry = entry.ok()?;

@@ -9,7 +9,7 @@ A keyboard-driven two-pane file manager with vim keys, for Windows, macOS and Li
 The screen is two file lists and a log, in the tradition of あふｗ. The keys follow vim and [vifm](https://vifm.info/).
 
 - **Two lists, nothing else.** No parent column and no permanent preview: name, size and date get all the room.
-- **Careful with files.** Copies get their real name only once they are complete, existing files are never overwritten, and `u` undoes copies, moves, renames and trashing.
+- **Careful with files.** Copies get their real name only once they are complete, existing files are never overwritten, and `u` undoes copies, moves, renames and trashing. Renaming, moving and undoing are refused in a directory that another program has replaced meanwhile.
 - **A preview when you ask for it.** `w` shows the text, image or directory under the cursor in place of the other pane. The images next to it are read ahead.
 - **Explorer's icons**, including those of each program (Windows). Other systems get plain file and folder icons.
 - **Works in the background.** Copies and moves queue up with a progress bar while you keep browsing.
