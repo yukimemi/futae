@@ -6,7 +6,17 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use super::pane::{Entry, ListOptions, list_shown as list};
+use super::{
+    pane::{Entry, ListOptions, list_shown},
+    place,
+};
+
+/// Every listing is shown as soon as it is read.
+fn list(dir: &Path, options: ListOptions) -> io::Result<Vec<Entry>> {
+    let (number, entries) = list_shown(dir, options)?;
+    place::seen(dir, number);
+    Ok(entries)
+}
 
 pub struct Row {
     pub entry: Entry,

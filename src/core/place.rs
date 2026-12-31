@@ -132,9 +132,8 @@ fn replaced(path: &Path) -> io::Error {
     io::Error::other(format!("{} was replaced by another one", path.display()))
 }
 
-/// To be called when `dir` is listed.
-pub fn seen(dir: &Path) {
-    let number = of_dir(dir);
+/// To be called when a listing of `dir` is shown, with the number it had before it was read.
+pub fn seen(dir: &Path, number: Option<Number>) {
     let mut seen = lock(&SEEN);
     match number {
         Some(number) => seen.insert(dir.to_path_buf(), number),

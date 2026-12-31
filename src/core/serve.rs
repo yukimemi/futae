@@ -232,6 +232,8 @@ impl<W: Write> Server<W> {
             }
             Call::Create { dir, name } => ops::create(&dir, &name, false)?,
             Call::Rename { from, name } => {
+                // Spelled as the tree listed it, or the directory it is in is not recognised.
+                let from = absolute(&from);
                 match ops::rename(&from, &name, Known::parents([&from]))? {
                     Some(job) => job,
                     None => return Ok(Answer::Value(json!({ "queued": false }))),
@@ -264,6 +266,8 @@ impl<W: Write> Server<W> {
                 dest,
                 conflict,
             } => {
+                let sources: Vec<_> = sources.iter().map(|path| absolute(path)).collect();
+                let dest = absolute(&dest);
                 if conflict.is_none() {
                     let taken = ops::taken(&sources, &dest);
                     if !taken.is_empty() {

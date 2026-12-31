@@ -37,7 +37,7 @@ use crate::core::{
     names,
     ops::{self, Conflict, Job, Mode, Report, Undo},
     pane::{Entry, ListOptions, Pane, list_shown},
-    place::Known,
+    place::{self, Known, Number},
     search::{self, Search},
 };
 use edit_names::NameEdit;
@@ -423,7 +423,7 @@ impl Filer {
         side: usize,
         dir: PathBuf,
         focus: Option<String>,
-        result: io::Result<Vec<Entry>>,
+        result: io::Result<(Option<Number>, Vec<Entry>)>,
         refresh: bool,
         cx: &mut Context<Self>,
     ) {
@@ -435,7 +435,8 @@ impl Filer {
             _ if refresh && this.pane.visual_anchor.is_some() => {
                 this.refresh_pending = true;
             }
-            Ok(entries) => {
+            Ok((number, entries)) => {
+                place::seen(&dir, number);
                 let moved = dir != this.pane.dir;
                 let cursor = this.pane.cursor;
                 this.pane.set_listing(dir, entries, focus.as_deref());

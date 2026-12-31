@@ -580,15 +580,22 @@ impl Run<'_> {
             .parent()
             .ok_or_else(|| invalid("no parent directory"))?;
         let numbers = place::all_in(source);
+        let (parent, item) = (source.parent(), place::of_item(source));
+        let number = parent.and_then(place::of_dir);
         let partial = self.copy_partial(source, dest)?;
         self.place(&partial, target, replace)?;
         place::left(numbers, target);
-        remove(source).map_err(|error| {
-            self.undoable(Step::Trash(target.to_path_buf()));
-            io::Error::other(format!(
-                "copied, but the original could not be removed: {error}"
-            ))
-        })
+        // What took the place of the source while it was being copied is not what was copied.
+        parent
+            .map_or(Ok(()), |dir| place::check_dir(dir, number))
+            .and_then(|()| place::check_item(source, item))
+            .and_then(|()| remove(source))
+            .map_err(|error| {
+                self.undoable(Step::Trash(target.to_path_buf()));
+                io::Error::other(format!(
+                    "copied, but the original could not be removed: {error}"
+                ))
+            })
     }
 
     /// Copies `source` to a temporary name in `dest`, or leaves nothing behind.
@@ -1371,7 +1378,10 @@ mod tests {
     fn a_directory_replaced_since_it_was_listed_is_left_alone() {
         let f = fixture();
         let (sub, x) = (f.from.join("sub"), f.from.join("sub/x"));
-        let list = |dir: &Path| crate::core::pane::list_shown(dir, Default::default()).unwrap();
+        let list = |dir: &Path| {
+            let (number, _) = crate::core::pane::list_shown(dir, Default::default()).unwrap();
+            place::seen(dir, number);
+        };
         list(&sub);
         list(&f.to);
         let mut known = Known::parents([&x]);
@@ -1448,6 +1458,35 @@ mod tests {
             .unwrap();
         assert_eq!(names(&f.to), ["sub"]);
         assert!(f.to.join("sub/x").exists() && !f.from.join("sub").exists());
+    }
+
+    #[test]
+    fn moving_across_file_systems_leaves_what_took_the_place_of_the_source() {
+        let f = fixture();
+        let sub = f.from.join("sub");
+        let mut replaced = false;
+        let mut replace_once = |_: &Progress| {
+            // Not while the file is still open, which Windows doesn't allow.
+            if !replaced && fs::rename(&sub, sub.with_extension("kept")).is_ok() {
+                fs::create_dir(&sub).unwrap();
+                fs::write(sub.join("x"), "unrelated").unwrap();
+                replaced = true;
+            }
+        };
+        let cancel = AtomicBool::new(false);
+        let mut run = Run {
+            cancel: &cancel,
+            emit: &mut replace_once,
+            progress: Progress::default(),
+            steps: Vec::new(),
+            report: Report::default(),
+        };
+        let error = run
+            .move_by_copy(&sub.join("x"), &f.to.join("x"), false)
+            .unwrap_err();
+        assert!(error.to_string().contains("replaced"), "{error}");
+        assert_eq!(fs::read_to_string(sub.join("x")).unwrap(), "unrelated");
+        assert_eq!(fs::read_to_string(f.to.join("x")).unwrap(), "x");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::{
 
 use serde::Deserialize;
 
-use super::place;
+use super::place::{self, Number};
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -39,11 +39,13 @@ pub struct ListOptions {
     pub reverse: bool,
 }
 
-/// A listing that renames and moves act on, which is what makes `dir` the one the user means.
-/// A preview is not one: a pane still showing an older listing would act on the new directory.
-pub fn list_shown(dir: &Path, options: ListOptions) -> io::Result<Vec<Entry>> {
-    place::seen(dir);
-    list(dir, options)
+/// A listing that renames and moves will act on, with the number `dir` had before it was read.
+/// Only once it is shown is that passed to `place::seen`, making `dir` the one the user means.
+/// A preview or a listing thrown away doesn't: a pane still showing an older listing would act
+/// on the new directory.
+pub fn list_shown(dir: &Path, options: ListOptions) -> io::Result<(Option<Number>, Vec<Entry>)> {
+    let number = place::of_dir(dir);
+    Ok((number, list(dir, options)?))
 }
 
 pub fn list(dir: &Path, options: ListOptions) -> io::Result<Vec<Entry>> {
