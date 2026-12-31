@@ -305,8 +305,7 @@ impl Run<'_> {
 
     /// Latest step first. Steps that fail stay undoable, and so does everything that was in a
     /// directory that didn't move back: its old path may now belong to something else.
-    /// Spelled as the file system compares names, since the paths come from the user, and also
-    /// with the links above them resolved, since one path may lead into another through a link.
+    /// Spelled as the file system compares names, since the paths come from the user.
     fn undo(mut self, undo: Undo) -> Report {
         self.report.total = undo.steps.len();
         let mut left = Vec::new();
@@ -316,10 +315,9 @@ impl Run<'_> {
                 self.report.cancelled = true;
             }
             let in_stuck = |path: &Path| {
-                !stuck.is_empty()
-                    && spellings(path)
-                        .iter()
-                        .any(|path| stuck.iter().any(|dir| path.starts_with(dir)))
+                stuck
+                    .iter()
+                    .any(|dir| Path::new(&key(path)).starts_with(dir))
             };
             let blocked = match &step {
                 Step::MoveBack { from, to } => in_stuck(from) || in_stuck(to),
@@ -329,7 +327,7 @@ impl Run<'_> {
             if self.report.cancelled || blocked {
                 // What it would have brought back is not there either.
                 if blocked && let Step::MoveBack { to, .. } = &step {
-                    stuck.extend(spellings(to));
+                    stuck.push(PathBuf::from(key(to)));
                 }
                 left.push(step);
                 continue;
@@ -358,7 +356,7 @@ impl Run<'_> {
                     }
                     // Its old path is where whatever was in it would go back to.
                     if let Step::MoveBack { to, .. } = &step {
-                        stuck.extend(spellings(to));
+                        stuck.push(PathBuf::from(key(to)));
                     }
                     left.push(step);
                 }
@@ -644,17 +642,6 @@ fn copy_link(source: &Path, target: &Path) -> io::Result<()> {
     } else {
         symlink_file(link, target)
     }
-}
-
-/// A path as `names::key` spells it, and again with the links in its directory resolved.
-fn spellings(path: &Path) -> Vec<PathBuf> {
-    let mut spellings = vec![PathBuf::from(key(path))];
-    if let (Some(dir), Some(name)) = (path.parent(), path.file_name())
-        && let Ok(dir) = fs::canonicalize(dir)
-    {
-        spellings.push(PathBuf::from(key(&dir.join(name))));
-    }
-    spellings
 }
 
 /// A temporary name in `dir`.
@@ -1118,26 +1105,6 @@ mod tests {
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(fs::read_to_string(path("a/x")).unwrap(), "mine");
         assert_eq!(fs::read_to_string(path("b/y")).unwrap(), "b's");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn undo_leaves_what_was_reached_through_a_link_to_a_directory_that_cant_move_back() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = |name: &str| dir.path().join(name);
-        fs::create_dir(path("a")).unwrap();
-        fs::write(path("a/x"), "mine").unwrap();
-        std::os::unix::fs::symlink("a", path("alias")).unwrap();
-        let renames = [("a", "b"), ("alias/x", "alias/y")];
-        let renames = renames.map(|(from, to)| (path(from), path(to))).to_vec();
-        let report = run(Job::RenameAll(renames));
-        assert!(report.errors.is_empty(), "{:?}", report.errors);
-        fs::create_dir(path("a")).unwrap();
-        fs::write(path("a/y"), "theirs").unwrap();
-        let report = run(Job::Undo(report.undo.unwrap()));
-        assert_eq!((report.done, report.errors.len()), (0, 1));
-        assert_eq!(fs::read_to_string(path("a/y")).unwrap(), "theirs");
-        assert_eq!(fs::read_to_string(path("b/y")).unwrap(), "mine");
     }
 
     #[test]

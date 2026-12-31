@@ -6,7 +6,8 @@
 //! pairs of old and new paths, to be followed in their order. End of input cancels what is running and exits.
 
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
+    fs,
     io::{BufRead, Write},
     path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -174,6 +175,34 @@ pub fn run(config: Config, input: impl BufRead, output: impl Write + Send + 'sta
     Ok(read?)
 }
 
+/// A path that, with the links above it followed, is inside another of the paths without being
+/// so as spelled. Renames are ordered and undone by the spelling.
+fn inside_through_a_link(paths: &[PathBuf]) -> Option<&PathBuf> {
+    let resolved = |path: &PathBuf| match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => {
+            fs::canonicalize(dir).map_or_else(|_| path.clone(), |dir| dir.join(name))
+        }
+        _ => path.clone(),
+    };
+    let resolved: Vec<_> = paths.iter().map(resolved).collect();
+    let index: HashMap<_, _> = resolved
+        .iter()
+        .enumerate()
+        .map(|(i, path)| (names::key(path), i))
+        .collect();
+    paths
+        .iter()
+        .zip(&resolved)
+        .find(|(path, resolved)| {
+            resolved.ancestors().skip(1).any(|dir| {
+                index.get(&names::key(dir)).is_some_and(|&outer| {
+                    !Path::new(&names::key(path)).starts_with(names::key(&paths[outer]))
+                })
+            })
+        })
+        .map(|(path, _)| path)
+}
+
 /// Also turns the `/` that editors use on Windows into `\\`.
 fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.into())
@@ -244,6 +273,12 @@ impl<W: Write> Server<W> {
                     .find(|path| path.components().any(|part| part == Component::ParentDir))
                 {
                     anyhow::bail!("nothing renamed: {} has a `..`", path.display());
+                }
+                if let Some(path) = inside_through_a_link(&paths) {
+                    anyhow::bail!(
+                        "nothing renamed: {} is inside another of them through a link",
+                        path.display()
+                    );
                 }
                 let renames = names::plan_names(&paths, &names).map_err(anyhow::Error::msg)?;
                 if renames.is_empty() {
@@ -525,6 +560,50 @@ mod tests {
             .unwrap();
         assert!(client.next()["error"].is_string());
         assert_eq!(client.call("undo", json!({}))["result"]["queued"], false);
+        client.stop();
+    }
+
+    #[test]
+    fn a_rename_all_through_a_link_into_another_of_its_paths_is_refused() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        fs::create_dir_all(path("deep/a")).unwrap();
+        fs::write(path("deep/a/x"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("deep/a", path("link")).unwrap();
+        // A junction needs no privilege.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(path("link"))
+                .arg(path("deep").join("a"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let mut client = Client::start();
+        let reply = client.call(
+            "rename_all",
+            json!({ "renames": [
+                { "from": path("deep/a"), "name": "b" },
+                { "from": path("link/x"), "name": "y" },
+            ] }),
+        );
+        assert!(reply["error"].is_string(), "{reply}");
+        assert!(path("deep/a/x").exists());
+        // The link itself and what is through it are not inside one another as spelled either.
+        let reply = client.call(
+            "rename_all",
+            json!({ "renames": [
+                { "from": path("link"), "name": "link2" },
+                { "from": path("link/x"), "name": "y" },
+            ] }),
+        );
+        assert_eq!(reply["result"]["queued"], true, "{reply}");
+        client.finished();
+        assert!(path("deep/a/y").exists() && path("link2").exists());
         client.stop();
     }
 }
