@@ -2,12 +2,13 @@
 //!
 //! One JSON object per line. Requests have an `id` and a `method`, and each gets a reply with that
 //! `id` and either a `result` or an `error`. File operations are only queued by their request; how
-//! they went comes later, as a `finished` event with the `request` it is about. End of input cancels what is running and exits.
+//! they went comes later, as a `finished` event with the `request` it is about. Its `moved` has
+//! pairs of old and new paths, to be followed in their order. End of input cancels what is running and exits.
 
 use std::{
     collections::{HashSet, VecDeque},
     io::{BufRead, Write},
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
     thread,
 };
@@ -19,6 +20,7 @@ use serde_json::{Value, json};
 use super::{
     config::Config,
     jobs::{Event, Queue},
+    names,
     ops::{self, Conflict, Job, Mode, Undo},
     pane::ListOptions,
     tree,
@@ -57,6 +59,11 @@ enum Call {
         from: PathBuf,
         name: String,
     },
+    /// All in one job, and one `undo`. Names can be swapped, and a directory renamed together
+    /// with what is in it. `from` is always the path before any of the renames.
+    RenameAll {
+        renames: Vec<NewName>,
+    },
     Trash {
         paths: Vec<PathBuf>,
     },
@@ -69,6 +76,12 @@ enum Call {
     },
     Undo,
     Cancel,
+}
+
+#[derive(Deserialize)]
+struct NewName {
+    from: PathBuf,
+    name: String,
 }
 
 enum Answer {
@@ -133,7 +146,10 @@ pub fn run(config: Config, input: impl BufRead, output: impl Write + Send + 'sta
         match serde_json::from_slice::<Request>(&line) {
             // Reading directories can take long, and must not hold up a `cancel`.
             Ok(Request { id, call })
-                if matches!(call, Call::Tree { .. } | Call::Transfer { .. }) =>
+                if matches!(
+                    call,
+                    Call::Tree { .. } | Call::Transfer { .. } | Call::RenameAll { .. }
+                ) =>
             {
                 let server = server.clone();
                 thread::spawn(move || server.answer(id, call));
@@ -156,6 +172,12 @@ pub fn run(config: Config, input: impl BufRead, output: impl Write + Send + 'sta
     worker.join().ok();
     reporter.join().ok();
     Ok(read?)
+}
+
+/// Also turns the `/` that editors use on Windows into `\\`, and drops one at the end.
+fn absolute(path: &Path) -> PathBuf {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
+    path.components().collect()
 }
 
 impl<W: Write> Server<W> {
@@ -212,6 +234,26 @@ impl<W: Write> Server<W> {
                 Some(job) => job,
                 None => return Ok(Answer::Value(json!({ "queued": false }))),
             },
+            Call::RenameAll { renames } => {
+                let (paths, names): (Vec<_>, Vec<_>) = renames
+                    .into_iter()
+                    .map(|rename| (absolute(&rename.from), rename.name))
+                    .unzip();
+                // Two spellings of a path would hide that one is inside the other.
+                if let Some(path) = paths
+                    .iter()
+                    .find(|path| path.components().any(|part| part == Component::ParentDir))
+                {
+                    anyhow::bail!("nothing renamed: {} has a `..`", path.display());
+                }
+                let renames = names::plan_names(&paths, &names).map_err(anyhow::Error::msg)?;
+                if renames.is_empty() {
+                    return Ok(Answer::Value(json!({ "queued": false })));
+                }
+                // Answered now; the job checks again when it runs, as the tree may change meanwhile.
+                let dir = ops::check_links(&renames)?;
+                Job::RenameAll(renames, Some(dir))
+            }
             Call::Trash { paths } => Job::Trash(paths),
             Call::Transfer {
                 mode,
@@ -252,8 +294,6 @@ impl<W: Write> Server<W> {
         reveal: Option<&Path>,
         hidden: bool,
     ) -> Result<Value> {
-        // Also turns the `/` that editors use on Windows into `\\`.
-        let absolute = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.into());
         let root = absolute(root);
         let open: HashSet<PathBuf> = open.iter().map(|path| absolute(path)).collect();
         let reveal = reveal.map(absolute);
@@ -294,6 +334,11 @@ impl<W: Write> Server<W> {
                     jobs.finished();
                 }
                 state.undo.extend(report.undo);
+                let moved: Vec<_> = report
+                    .moved
+                    .iter()
+                    .filter_map(|(from, to)| Some([from.to_str()?, to.to_str()?]))
+                    .collect();
                 json!({
                     "event": "finished",
                     "request": state.requests.pop_front(),
@@ -302,6 +347,7 @@ impl<W: Write> Server<W> {
                     "total": report.total,
                     "errors": report.errors,
                     "cancelled": report.cancelled,
+                    "moved": moved,
                     "focus": report.focus.as_deref().and_then(Path::to_str),
                 })
             }
@@ -375,6 +421,11 @@ mod tests {
         }
     }
 
+    fn undone(moved: &Value) -> Value {
+        let moved = moved.as_array().unwrap().iter().rev();
+        moved.map(|pair| json!([pair[1], pair[0]])).collect()
+    }
+
     #[test]
     fn a_client_can_browse_and_change_files() {
         let temp = tempfile::tempdir().unwrap();
@@ -416,6 +467,21 @@ mod tests {
         client.finished();
         assert!(root.join("new").is_dir());
 
+        let all = json!([
+            { "from": slashes(root.join("sub")), "name": "new" },
+            { "from": slashes(root.join("new")), "name": "sub" },
+            { "from": slashes(root.join("sub/資料")), "name": "子" },
+        ]);
+        client.call("rename_all", json!({ "renames": all }));
+        let finished = client.finished();
+        assert_eq!(finished["errors"], json!([]));
+        assert_eq!(finished["done"], 3);
+        assert!(finished["moved"].is_array());
+        assert!(root.join("new/子/議事録.txt").exists());
+        client.call("undo", json!({}));
+        assert_eq!(client.finished()["moved"], undone(&finished["moved"]));
+        assert!(root.join("sub/資料/議事録.txt").exists());
+
         // A taken name is reported, and nothing is copied until the client has decided.
         fs::write(root.join("new/議事録.txt"), "old").unwrap();
         let copy = json!({ "mode": "copy", "sources": [file], "dest": root.join("new") });
@@ -442,6 +508,20 @@ mod tests {
                 "rename",
                 json!({ "from": temp.path().join("a"), "name": ".." }),
             ),
+            (
+                "rename_all",
+                json!({ "renames": [
+                    { "from": temp.path().join("a"), "name": "x" },
+                    { "from": temp.path().join("b"), "name": "x" },
+                ] }),
+            ),
+            (
+                "rename_all",
+                json!({ "renames": [
+                    { "from": temp.path().join("a"), "name": "x" },
+                    { "from": temp.path().join("a/"), "name": "y" },
+                ] }),
+            ),
         ] {
             let reply = client.call(method, params);
             assert!(reply["error"].is_string(), "{method}: {reply}");
@@ -455,6 +535,53 @@ mod tests {
             .unwrap();
         assert!(client.next()["error"].is_string());
         assert_eq!(client.call("undo", json!({}))["result"]["queued"], false);
+        client.stop();
+    }
+
+    #[test]
+    fn rename_all_doesnt_mix_what_is_behind_a_link_with_the_rest() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        fs::create_dir_all(path("deep/a")).unwrap();
+        fs::write(path("deep/a/x"), "").unwrap();
+        fs::write(path("deep/a/z"), "").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("deep/a", path("link")).unwrap();
+        // A junction needs no privilege.
+        #[cfg(windows)]
+        assert!(
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(path("link"))
+                .arg(path("deep").join("a"))
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let mut client = Client::start();
+        for other in ["deep/a", "link"] {
+            let reply = client.call(
+                "rename_all",
+                json!({ "renames": [
+                    { "from": path(other), "name": "b" },
+                    { "from": path("link/x"), "name": "y" },
+                ] }),
+            );
+            assert!(reply["error"].is_string(), "{reply}");
+        }
+        assert!(path("deep/a/x").exists());
+        let reply = client.call(
+            "rename_all",
+            json!({ "renames": [
+                { "from": path("link/z"), "name": "x" },
+                { "from": path("link/x"), "name": "z" },
+            ] }),
+        );
+        assert_eq!(reply["result"]["queued"], true, "{reply}");
+        client.finished();
+        assert_eq!(client.call("undo", json!({}))["result"]["queued"], true);
+        assert_eq!(client.finished()["errors"], json!([]));
         client.stop();
     }
 }

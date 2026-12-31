@@ -153,7 +153,7 @@ impl Filer {
                 if let Some(Prompt::Confirm(Confirm::Rename { renames, .. })) = this.prompt.take() {
                     if unchanged {
                         this.name_edit = None;
-                        this.jobs.push(Job::RenameAll(renames));
+                        this.jobs.push(Job::RenameAll(renames, None));
                     } else {
                         this.log(
                             Level::Info,

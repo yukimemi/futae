@@ -25,7 +25,7 @@ pub fn text(paths: &[PathBuf]) -> Result<String, String> {
 }
 
 /// Two names the file system takes for the same are the same here.
-fn key(path: &Path) -> String {
+pub fn key(path: &Path) -> String {
     let path = path.to_string_lossy();
     if cfg!(any(windows, target_os = "macos")) {
         path.to_lowercase()
@@ -47,6 +47,12 @@ pub fn plan(paths: &[PathBuf], edited: &str) -> Result<Vec<Rename>, String> {
     while lines.len() > paths.len() && lines.last().is_some_and(|line| line.is_empty()) {
         lines.pop();
     }
+    plan_names(paths, &lines)
+}
+
+/// As `plan`, with the new names of the files in the same order. A directory and what is in it can
+/// be renamed together; all new paths are still in the old directories then.
+pub fn plan_names(paths: &[PathBuf], lines: &[impl AsRef<str>]) -> Result<Vec<Rename>, String> {
     if lines.len() != paths.len() {
         return Err(format!(
             "nothing renamed: {} lines for {} files; keep one line per file",
@@ -56,7 +62,14 @@ pub fn plan(paths: &[PathBuf], edited: &str) -> Result<Vec<Rename>, String> {
     }
     let mut renames = Vec::new();
     let mut taken = HashSet::new();
+    let mut listed = HashSet::new();
     for (path, line) in paths.iter().zip(lines) {
+        let line = line.as_ref();
+        // Different names that aren't Unicode can have the same key.
+        let exact = path.to_str().is_none().then_some(path);
+        if !listed.insert((key(path), exact)) {
+            return Err(format!("nothing renamed: {:?} is listed twice", name(path)));
+        }
         let to = if line == name(path) {
             path.clone()
         } else {
@@ -70,7 +83,7 @@ pub fn plan(paths: &[PathBuf], edited: &str) -> Result<Vec<Rename>, String> {
             renames.push((path.clone(), to));
         }
     }
-    let leaving: HashSet<_> = renames.iter().map(|(from, _)| key(from)).collect();
+    let leaving = leaving(&renames);
     let blocked = renames
         .iter()
         .find(|(_, to)| !leaving.contains(&key(to)) && exists(to));
@@ -80,11 +93,16 @@ pub fn plan(paths: &[PathBuf], edited: &str) -> Result<Vec<Rename>, String> {
     }
 }
 
+/// The old names, for `waits_for_another`.
+pub fn leaving(renames: &[Rename]) -> HashSet<String> {
+    renames.iter().map(|(from, _)| key(from)).collect()
+}
+
 /// Whether the new name is still in use by a file that is renamed too, as when two names are
 /// swapped. Changing only the case of a name is not that.
-pub fn waits_for_another(renames: &[Rename], (from, to): &Rename) -> bool {
+pub fn waits_for_another(leaving: &HashSet<String>, (from, to): &Rename) -> bool {
     let to = key(to);
-    to != key(from) && renames.iter().any(|(other, _)| key(other) == to)
+    to != key(from) && leaving.contains(&to)
 }
 
 #[cfg(test)]
@@ -108,6 +126,7 @@ mod tests {
         let marked = [path("\u{feff}a")];
         assert_eq!(plan(&marked, &text(&marked).unwrap()), Ok(vec![]));
         assert_eq!(plan(&paths, "b\na").unwrap().len(), 2, "a swap");
+        assert!(plan(&[path("a"), path("a")], "x\ny").is_err());
         for edited in ["a", "a\nb\nc", "x\nx", "a\n", "a\n../b", "a\nother", "b\nb"] {
             assert!(plan(&paths, edited).is_err(), "{edited:?}");
         }
