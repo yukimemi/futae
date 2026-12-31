@@ -146,7 +146,10 @@ pub fn run(config: Config, input: impl BufRead, output: impl Write + Send + 'sta
         match serde_json::from_slice::<Request>(&line) {
             // Reading directories can take long, and must not hold up a `cancel`.
             Ok(Request { id, call })
-                if matches!(call, Call::Tree { .. } | Call::Transfer { .. }) =>
+                if matches!(
+                    call,
+                    Call::Tree { .. } | Call::Transfer { .. } | Call::RenameAll { .. }
+                ) =>
             {
                 let server = server.clone();
                 thread::spawn(move || server.answer(id, call));
