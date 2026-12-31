@@ -174,9 +174,10 @@ pub fn run(config: Config, input: impl BufRead, output: impl Write + Send + 'sta
     Ok(read?)
 }
 
-/// Also turns the `/` that editors use on Windows into `\\`.
+/// Also turns the `/` that editors use on Windows into `\\`, and drops one at the end.
 fn absolute(path: &Path) -> PathBuf {
-    std::path::absolute(path).unwrap_or_else(|_| path.into())
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.into());
+    path.components().collect()
 }
 
 impl<W: Write> Server<W> {
@@ -245,13 +246,13 @@ impl<W: Write> Server<W> {
                 {
                     anyhow::bail!("nothing renamed: {} has a `..`", path.display());
                 }
-                // Answered now; the job checks again when it runs, as the tree may change meanwhile.
-                ops::check_links(&paths)?;
                 let renames = names::plan_names(&paths, &names).map_err(anyhow::Error::msg)?;
                 if renames.is_empty() {
                     return Ok(Answer::Value(json!({ "queued": false })));
                 }
-                Job::RenameAll(renames)
+                // Answered now; the job checks again when it runs, as the tree may change meanwhile.
+                let dir = ops::check_links(&renames)?;
+                Job::RenameAll(renames, Some(dir))
             }
             Call::Trash { paths } => Job::Trash(paths),
             Call::Transfer {
@@ -512,6 +513,13 @@ mod tests {
                 json!({ "renames": [
                     { "from": temp.path().join("a"), "name": "x" },
                     { "from": temp.path().join("b"), "name": "x" },
+                ] }),
+            ),
+            (
+                "rename_all",
+                json!({ "renames": [
+                    { "from": temp.path().join("a"), "name": "x" },
+                    { "from": temp.path().join("a/"), "name": "y" },
                 ] }),
             ),
         ] {

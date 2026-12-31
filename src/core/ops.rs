@@ -39,17 +39,20 @@ pub enum Conflict {
 }
 
 /// Renames are ordered and undone by which path is inside which, as spelled. That holds as long as
-/// there is no link anywhere below the directory they have in common.
-pub fn check_links(paths: &[PathBuf]) -> anyhow::Result<()> {
-    let dirs: HashSet<&Path> = paths.iter().filter_map(|path| path.parent()).collect();
-    let Some(mut common) = dirs.iter().next().copied() else {
-        return Ok(());
-    };
-    while !dirs.iter().all(|dir| dir.starts_with(common)) {
-        common = common
-            .parent()
-            .context("nothing renamed: the files have no directory in common")?;
+/// there is no link anywhere below the directory they have in common, which is returned with its
+/// own links followed.
+pub fn check_links(renames: &[Rename]) -> anyhow::Result<PathBuf> {
+    let dirs: HashSet<&Path> = renames
+        .iter()
+        .filter_map(|(from, _)| from.parent())
+        .collect();
+    let mut common = dirs.iter().next().copied();
+    while let Some(dir) = common
+        && !dirs.iter().all(|other| other.starts_with(dir))
+    {
+        common = dir.parent();
     }
+    let common = common.context("nothing renamed: the files have no directory in common")?;
     let real = |dir: &Path| {
         fs::canonicalize(dir).with_context(|| format!("nothing renamed: {}", dir.display()))
     };
@@ -65,7 +68,7 @@ pub fn check_links(paths: &[PathBuf]) -> anyhow::Result<()> {
             );
         }
     }
-    Ok(())
+    Ok(real_common)
 }
 
 #[derive(Debug)]
@@ -83,7 +86,8 @@ pub enum Job {
         from: PathBuf,
         to: PathBuf,
     },
-    RenameAll(Vec<Rename>),
+    /// With what `check_links` returned, if the job has to find the same directory when it runs.
+    RenameAll(Vec<Rename>, Option<PathBuf>),
     Create {
         path: PathBuf,
         dir: bool,
@@ -142,7 +146,7 @@ impl Job {
             Job::Trash(paths) => format!("trash {}", items(paths.len())),
             Job::Delete(paths) => format!("delete {}", items(paths.len())),
             Job::Rename { from, to } => format!("rename {} → {}", file_name(from), file_name(to)),
-            Job::RenameAll(renames) => format!("rename {}", items(renames.len())),
+            Job::RenameAll(renames, _) => format!("rename {}", items(renames.len())),
             Job::Create { path, .. } => format!("create {}", file_name(path)),
             Job::Undo(undo) => format!("undo: {}", undo.label),
         }
@@ -188,7 +192,7 @@ impl Job {
                 });
                 Ok(())
             }),
-            Job::RenameAll(renames) => run.rename_all(&renames),
+            Job::RenameAll(renames, dir) => run.rename_all(&renames, dir),
             Job::Create { path, dir } => run.each(vec![path], |run, path| {
                 if dir {
                     fs::create_dir(path)?;
@@ -256,11 +260,22 @@ impl Run<'_> {
         }
     }
 
-    fn rename_all(&mut self, renames: &[Rename]) {
+    fn rename_all(&mut self, renames: &[Rename], dir: Option<PathBuf>) {
         self.report.total = renames.len();
-        let paths: Vec<PathBuf> = renames.iter().map(|(from, _)| from.clone()).collect();
-        if let Err(error) = check_links(&paths) {
-            self.report.errors.push(format!("{error:#}"));
+        if self.cancel.load(Ordering::Relaxed) {
+            self.report.cancelled = true;
+            return;
+        }
+        let error = match check_links(renames) {
+            Ok(found) if dir.is_none_or(|dir| dir == found) => None,
+            Ok(found) => Some(format!(
+                "nothing renamed: the files are now in {}",
+                found.display()
+            )),
+            Err(error) => Some(format!("{error:#}")),
+        };
+        if let Some(error) = error {
+            self.report.errors.push(error);
             return;
         }
         // What is in a directory comes before the directory, whose old path is gone afterwards.
@@ -1021,7 +1036,7 @@ mod tests {
         // a and b swap, x takes the place of y, and c only changes its case.
         let renames = [("a", "b"), ("b", "a"), ("x", "y"), ("y", "z"), ("c", "C")];
         let renames = renames.map(|(from, to)| (path(from), path(to))).to_vec();
-        let report = run(Job::RenameAll(renames));
+        let report = run(Job::RenameAll(renames, None));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.done, 5);
         let expected = [("C", "c"), ("a", "b"), ("b", "a"), ("y", "x"), ("z", "y")];
@@ -1047,7 +1062,7 @@ mod tests {
             ("b/x", "b/z"),
         ];
         let renames = renames.map(|(from, to)| (path(from), path(to))).to_vec();
-        let report = run(Job::RenameAll(renames));
+        let report = run(Job::RenameAll(renames, None));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!(report.done, 5);
         assert!(report.focus.unwrap().exists());
@@ -1091,7 +1106,7 @@ mod tests {
         let (x, y) = (format!("{a}/x"), format!("{a}/y"));
         let renames = [("a", "b"), (x.as_str(), y.as_str())];
         let renames = renames.map(|(from, to)| (path(from), path(to))).to_vec();
-        let report = run(Job::RenameAll(renames));
+        let report = run(Job::RenameAll(renames, None));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         // Someone else makes a new `a` with a `y` in it.
         fs::create_dir(path("a")).unwrap();
@@ -1117,7 +1132,7 @@ mod tests {
         fs::write(path("b/y"), "b's").unwrap();
         let renames = [("a", "b"), ("b", "a"), ("a/x", "a/y")];
         let renames = renames.map(|(from, to)| (path(from), path(to))).to_vec();
-        let report = run(Job::RenameAll(renames));
+        let report = run(Job::RenameAll(renames, None));
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         // Someone else takes the temporary names the swap went through.
         let partials: Vec<_> = report
@@ -1152,8 +1167,9 @@ mod tests {
         fs::write(path("a/x"), "").unwrap();
         let renames = [("a", "b"), ("a/x", "a/y")];
         let renames: Vec<_> = renames.map(|(from, to)| (path(from), path(to))).to_vec();
-        let paths: Vec<_> = renames.iter().map(|(from, _)| from.clone()).collect();
-        assert!(check_links(&paths).is_ok());
+        assert!(check_links(&renames).is_ok());
+        let inside = vec![renames[1].clone()];
+        let planned = check_links(&inside).unwrap();
         // Before the job runs, `a` makes way for a link to an unrelated directory.
         fs::rename(path("a"), path("kept")).unwrap();
         fs::create_dir(path("other")).unwrap();
@@ -1172,11 +1188,15 @@ mod tests {
                 .status
                 .success()
         );
-        let report = run(Job::RenameAll(renames));
+        let report = run(Job::RenameAll(renames, None));
         assert_eq!((report.done, report.errors.len()), (0, 1));
         assert!(report.undo.is_none());
         assert_eq!(fs::read_to_string(path("other/x")).unwrap(), "unrelated");
         assert!(path("a").exists() && !path("b").exists());
+        // Also if that is the directory they are all in.
+        let report = run(Job::RenameAll(inside, Some(planned)));
+        assert_eq!((report.done, report.errors.len()), (0, 1));
+        assert!(path("other/x").exists());
     }
 
     #[test]
@@ -1184,7 +1204,7 @@ mod tests {
         let f = fixture();
         let before = names(&f.from);
         let cancel = AtomicBool::new(true);
-        let report = Job::RenameAll(vec![(f.from.join("sub"), f.from.join("new"))])
+        let report = Job::RenameAll(vec![(f.from.join("sub"), f.from.join("new"))], None)
             .run(&cancel, &mut |_| {});
         assert!(report.cancelled && report.undo.is_none());
         assert_eq!(names(&f.from), before);
@@ -1197,10 +1217,8 @@ mod tests {
         // `gone` doesn't exist, and `taken` appeared after the check.
         fs::write(f.from.join("taken"), "").unwrap();
         let before = names(&f.from);
-        let report = run(Job::RenameAll(vec![
-            (a, f.from.join("taken")),
-            (b, f.from.join("new")),
-        ]));
+        let renames = vec![(a, f.from.join("taken")), (b, f.from.join("new"))];
+        let report = run(Job::RenameAll(renames, None));
         assert_eq!((report.done, report.errors.len()), (0, 2));
         assert_eq!(names(&f.from), before);
     }

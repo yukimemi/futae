@@ -65,7 +65,9 @@ pub fn plan_names(paths: &[PathBuf], lines: &[impl AsRef<str>]) -> Result<Vec<Re
     let mut listed = HashSet::new();
     for (path, line) in paths.iter().zip(lines) {
         let line = line.as_ref();
-        if !listed.insert(key(path)) {
+        // Different names that aren't Unicode can have the same key.
+        let exact = path.to_str().is_none().then_some(path);
+        if !listed.insert((key(path), exact)) {
             return Err(format!("nothing renamed: {:?} is listed twice", name(path)));
         }
         let to = if line == name(path) {
