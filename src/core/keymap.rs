@@ -48,6 +48,9 @@ actions! {
     Escape "escape" ["<Esc>"] "Leave the range, then clear the marks";
     Yank "yank" ["yy"] "Copy the files, to be pasted with p";
     Cut "cut" ["dd"] "Cut the files, to be moved with p";
+    CopyPath "copy-path" ["yp"] "Copy the full path to the clipboard";
+    CopyName "copy-name" ["yn"] "Copy the name to the clipboard";
+    CopyDirectory "copy-directory" ["yd"] "Copy the path of the directory it is in to the clipboard";
     Paste "paste" ["p"] "Paste into this directory, or the one opened in place around the cursor";
     CopyToOther "copy-to-other" ["gc"] "Copy to the other pane";
     MoveToOther "move-to-other" ["gm"] "Move to the other pane";

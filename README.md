@@ -57,6 +57,7 @@ Without directories futae opens the ones in the config, or the ones that were op
 | `J` `K` | Scroll the preview |
 | `Space` `v` `Ctrl-a` | Mark, mark a range, mark everything |
 | `yy` `dd` `p` | Copy, cut, paste. Cut files stay where they are until pasted |
+| `yp` `yn` `yd` | Copy the full path, the name, or the path of the directory it is in to the clipboard. With several marked, `yp` and `yn` copy a line for each, `yd` one for each different directory. End a range with `v` first, as `y` alone copies the files in it |
 | `gc` `gm` | Copy or move to the other pane |
 | `D` | Move to the trash |
 | `u` | Undo the last file operation |
@@ -145,7 +146,7 @@ The command is run by `cmd` on Windows and `sh` elsewhere. `terminal` sets the p
 
 ### Keys
 
-Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `toggle-directory` `close-all` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `file-manager` `context-menu` `folder-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `log` `help` `quit`.
+Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `toggle-directory` `close-all` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `copy-path` `copy-name` `copy-directory` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `file-manager` `context-menu` `folder-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `log` `help` `quit`.
 
 ## Use from an editor
 
