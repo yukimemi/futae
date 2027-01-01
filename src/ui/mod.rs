@@ -14,6 +14,8 @@ mod tests;
 mod theme;
 
 use std::{
+    borrow::Cow,
+    cmp::Ordering,
     collections::HashSet,
     io,
     path::{Path, PathBuf},
@@ -36,9 +38,10 @@ use crate::core::{
     keymap::{Action, Bound, Keymap, token},
     names,
     ops::{self, Conflict, Job, Mode, Report, Undo},
-    pane::{Entry, ListOptions, Pane, list_shown},
-    place::{Known, Number},
+    pane::{ListOptions, Pane},
+    place::Known,
     search::{self, Search},
+    tree::{self, Listed, Row},
 };
 use edit_names::NameEdit;
 use icons::Icons;
@@ -94,16 +97,24 @@ enum TextPrompt {
     },
     Command,
     Rename(PathBuf, Known),
-    Create(PathBuf),
+    Create {
+        dir: PathBuf,
+        /// Opened in place, and so not the one at the top of the pane.
+        nested: bool,
+    },
 }
 
 impl TextPrompt {
-    fn label(&self) -> &'static str {
+    fn label(&self) -> Cow<'static, str> {
         match self {
-            Self::Search { .. } => "/",
-            Self::Command => ":",
-            Self::Rename(..) => "rename: ",
-            Self::Create(_) => "create (end with / for a directory): ",
+            Self::Search { .. } => "/".into(),
+            Self::Command => ":".into(),
+            Self::Rename(..) => "rename: ".into(),
+            Self::Create { nested: false, .. } => "create (end with / for a directory): ".into(),
+            Self::Create { dir, .. } => {
+                let name = dir.file_name().unwrap_or_default().to_string_lossy();
+                format!("create in {name} (end with / for a directory): ").into()
+            }
         }
     }
 }
@@ -272,8 +283,6 @@ impl Filer {
         if let Some(warning) = warning {
             this.log(Level::Error, warning, cx);
         }
-        #[cfg(windows)]
-        this.watch_shell_panes();
         this.reload(cx);
         this
     }
@@ -335,18 +344,17 @@ impl Filer {
             cx.quit();
             return;
         }
-        let focus = report
+        let pane = &self.sides[self.active].pane;
+        let mut focus = report
             .focus
-            .filter(|path| path.parent() == Some(&*self.sides[self.active].pane.dir));
+            .filter(|path| path.parent().is_some_and(|dir| pane.shows(dir)));
         for side in 0..2 {
-            let name = focus
-                .as_ref()
-                .filter(|_| side == self.active)
-                .and_then(|path| path.file_name());
-            match name {
-                Some(name) => {
-                    let name = name.to_string_lossy().into_owned();
-                    self.load(side, self.sides[side].pane.dir.clone(), Some(name), cx);
+            self.sides[side].pane.follow(&report.moved);
+            match focus.take_if(|_| side == self.active) {
+                // Not `load`, which would open directories closed since.
+                Some(path) => {
+                    let dir = self.sides[side].pane.dir.clone();
+                    self.start_load(side, dir, Some(path), false, cx);
                 }
                 None => self.reload_side(side, cx),
             }
@@ -391,7 +399,11 @@ impl Filer {
         }
     }
 
-    fn load(&mut self, side: usize, dir: PathBuf, focus: Option<String>, cx: &mut Context<Self>) {
+    /// Shows `dir`, with the cursor on `focus`.
+    fn load(&mut self, side: usize, dir: PathBuf, focus: Option<PathBuf>, cx: &mut Context<Self>) {
+        if let Some(path) = &focus {
+            self.sides[side].pane.open_to(&dir, path);
+        }
         self.start_load(side, dir, focus, false, cx);
     }
 
@@ -399,14 +411,14 @@ impl Filer {
         &mut self,
         side: usize,
         dir: PathBuf,
-        focus: Option<String>,
+        focus: Option<PathBuf>,
         refresh: bool,
         cx: &mut Context<Self>,
     ) {
         let options = self.options;
         let listing = cx.background_executor().spawn({
-            let dir = dir.clone();
-            async move { list_shown(&dir, options) }
+            let (dir, open) = (dir.clone(), self.sides[side].pane.open.clone());
+            async move { tree::rows(&dir, &open, None, options) }
         });
         self.sides[side].stale = false;
         self.sides[side].loading = Some(cx.spawn(async move |this, cx| {
@@ -422,8 +434,8 @@ impl Filer {
         &mut self,
         side: usize,
         dir: PathBuf,
-        focus: Option<String>,
-        result: io::Result<(Option<Number>, Vec<Entry>)>,
+        focus: Option<PathBuf>,
+        result: io::Result<(Vec<Row>, Listed)>,
         refresh: bool,
         cx: &mut Context<Self>,
     ) {
@@ -435,16 +447,13 @@ impl Filer {
             _ if refresh && this.pane.visual_anchor.is_some() => {
                 this.refresh_pending = true;
             }
-            Ok((number, entries)) => {
+            Ok(listing) => {
                 let moved = dir != this.pane.dir;
                 let cursor = this.pane.cursor;
-                this.pane.set_listing(dir, entries, focus.as_deref());
-                this.pane.number = number;
+                this.pane.set_listing(dir, listing, focus.as_deref());
                 let reveal = moved || cursor != this.pane.cursor || focus.is_some();
                 #[cfg(windows)]
-                if moved {
-                    self.watch_shell_panes();
-                }
+                self.watch_shell_panes();
                 if reveal {
                     self.reveal_cursor(side);
                 }
@@ -565,13 +574,21 @@ impl Filer {
             Action::Visual => pane.toggle_visual(),
             Action::Escape => pane.escape(),
             Action::Parent => {
-                if let Some(parent) = pane.dir.parent().map(Path::to_path_buf) {
-                    let name = pane
-                        .dir
-                        .file_name()
-                        .map(|name| name.to_string_lossy().into_owned());
-                    self.load(active, parent, name, cx);
+                if pane.close_dir() {
+                    self.reload_side(active, cx);
+                } else if let Some(parent) = pane.dir.parent().map(Path::to_path_buf) {
+                    let dir = pane.dir.clone();
+                    self.load(active, parent, Some(dir), cx);
                 }
+            }
+            Action::ToggleDirectory => {
+                if pane.toggle_open() {
+                    self.reload_side(active, cx);
+                }
+            }
+            Action::CloseAll => {
+                pane.close_all();
+                self.reload_side(active, cx);
             }
             Action::Enter => {
                 if let Some(entry) = pane.current() {
@@ -585,11 +602,11 @@ impl Filer {
             }
             Action::SwitchPane => self.active = 1 - active,
             Action::SyncOther => {
-                let (dir, name) = (
+                let (dir, current) = (
                     pane.dir.clone(),
-                    pane.current().map(|entry| entry.name.to_string()),
+                    pane.current().map(|entry| entry.path.clone()),
                 );
-                self.load(1 - active, dir, name, cx);
+                self.load(1 - active, dir, current, cx);
             }
             Action::SwapPanes => {
                 // Listings under way know their side by index, so they have to start over.
@@ -632,15 +649,15 @@ impl Filer {
                 Some(undo) => self.jobs.push(Job::Undo(undo)),
                 None => self.log(Level::Info, "nothing to undo", cx),
             },
-            Action::Rename if pane.selected().len() > 1 => {
-                let paths = self.take_targets();
+            Action::Rename if pane.marked().nth(1).is_some() => {
+                let paths = self.take_marked();
                 self.edit_names(paths, window, cx);
             }
             Action::RenameInEditor => {
-                if pane.selected().is_empty() {
+                if pane.marked().next().is_none() {
                     pane.mark_all();
                 }
-                let paths = self.take_targets();
+                let paths = self.take_marked();
                 self.edit_names(paths, window, cx);
             }
             Action::Rename => {
@@ -652,16 +669,18 @@ impl Filer {
                         name.rfind('.').filter(|&dot| dot > 0)
                     };
                     let cursor = cursor.unwrap_or(name.len());
-                    let known = pane.known();
+                    let known = pane.known([&path]);
                     self.open_prompt(TextPrompt::Rename(path, known), name, cursor, window, cx);
                 }
             }
             Action::Create => {
-                let dir = pane.dir.clone();
-                self.open_prompt(TextPrompt::Create(dir), String::new(), 0, window, cx);
+                let dir = pane.destination().to_path_buf();
+                let nested = dir != pane.dir;
+                let kind = TextPrompt::Create { dir, nested };
+                self.open_prompt(kind, String::new(), 0, window, cx);
             }
             Action::Edit => self.edit(cx),
-            Action::FileManager => match pane.entries.get(pane.cursor) {
+            Action::FileManager => match pane.current() {
                 Some(entry) => cx.reveal_path(&entry.path),
                 None => cx.open_with_system(&pane.dir),
             },
@@ -714,6 +733,14 @@ impl Filer {
         paths
     }
 
+    /// The same for renaming, where a directory and what is in it each have a name.
+    fn take_marked(&mut self) -> Vec<PathBuf> {
+        let pane = &mut self.sides[self.active].pane;
+        let paths = pane.marked().map(|row| row.entry.path.clone()).collect();
+        pane.clear_selection();
+        paths
+    }
+
     fn fill_register(&mut self, mode: Mode, cx: &mut Context<Self>) {
         let paths: HashSet<_> = self.take_targets().into_iter().collect();
         if paths.is_empty() {
@@ -725,8 +752,23 @@ impl Filer {
             format!("{verb} {}; p pastes", items(paths.len())),
             cx,
         );
-        let known = self.sides[self.active].pane.known();
+        let known = self.sides[self.active].pane.known(&paths);
         self.register = Some(Register { mode, paths, known });
+    }
+
+    fn transfer_destination(&self, side: usize, mode: Mode) -> Option<PathBuf> {
+        let pane = &self.sides[side].pane;
+        let dest = pane.destination();
+        // Before the expanded rows arrive, we have no identity for the displayed destination.
+        (mode != Mode::Move || pane.shows(dest)).then(|| dest.to_path_buf())
+    }
+
+    fn destination_not_ready(&mut self, cx: &mut Context<Self>) {
+        self.log(
+            Level::Error,
+            "move not started: the destination is still being read, or can't be read",
+            cx,
+        );
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
@@ -734,37 +776,53 @@ impl Filer {
             self.log(Level::Info, "nothing to paste; yy copies and dd cuts", cx);
             return;
         };
-        let (mode, known) = (register.mode, register.known.clone());
+        let mode = register.mode;
+        let Some(dest) = self.transfer_destination(self.active, mode) else {
+            self.destination_not_ready(cx);
+            return;
+        };
+        let known = register.known.clone();
         let mut sources: Vec<_> = register.paths.iter().cloned().collect();
-        sources.sort();
         if mode == Mode::Move {
+            // Keep name order, except that descendants selected through a link must move first.
+            sources.sort_unstable_by(|a, b| match a.cmp(b) {
+                Ordering::Less if b.starts_with(a) => Ordering::Greater,
+                Ordering::Greater if a.starts_with(b) => Ordering::Less,
+                order => order,
+            });
             self.register = None;
+        } else {
+            sources.sort_unstable();
         }
-        self.transfer(mode, sources, self.active, known, cx);
+        self.transfer(mode, sources, self.active, dest, known, cx);
     }
 
     fn send_to_other(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        let other = 1 - self.active;
+        let Some(dest) = self.transfer_destination(other, mode) else {
+            self.destination_not_ready(cx);
+            return;
+        };
         let sources = self.take_targets();
-        let known = self.sides[self.active].pane.known();
-        self.transfer(mode, sources, 1 - self.active, known, cx);
+        let known = self.sides[self.active].pane.known(&sources);
+        self.transfer(mode, sources, other, dest, known, cx);
     }
 
-    /// Starts copying or moving into the directory of `side`, after asking about names that are
+    /// Starts copying or moving into `dest`, which `side` shows, after asking about names that are
     /// taken.
     fn transfer(
         &mut self,
         mode: Mode,
         sources: Vec<PathBuf>,
         side: usize,
+        dest: PathBuf,
         mut known: Known,
         cx: &mut Context<Self>,
     ) {
         if sources.is_empty() {
             return;
         }
-        let pane = &self.sides[side].pane;
-        let dest = pane.dir.clone();
-        known.add(&dest, pane.number);
+        known.add(&dest, self.sides[side].pane.number(&dest));
         let check = cx.background_executor().spawn(async move {
             let conflicts = ops::taken(&sources, &dest);
             (sources, dest, conflicts)
@@ -909,7 +967,7 @@ impl Filer {
                     Err(error) => self.log(Level::Error, format!("{name:?}: {error}"), cx),
                 }
             }
-            (TextPrompt::Create(dir), Some(typed)) => self.create(&dir, typed, false, cx),
+            (TextPrompt::Create { dir, .. }, Some(typed)) => self.create(&dir, typed, false, cx),
         }
     }
 
@@ -924,10 +982,16 @@ impl Filer {
         if line.trim().is_empty() {
             return;
         }
-        let dir = self.sides[self.active].pane.dir.clone();
+        let pane = &self.sides[self.active].pane;
         match ex::parse(line) {
-            Ok(Ex::Cd(path)) => self.load(self.active, expand_path(&path, &dir), None, cx),
-            Ok(Ex::Mkdir(name)) => self.create(&dir, &name, true, cx),
+            Ok(Ex::Cd(path)) => {
+                let dir = expand_path(&path, &pane.dir);
+                self.load(self.active, dir, None, cx);
+            }
+            Ok(Ex::Mkdir(name)) => {
+                let dir = pane.destination().to_path_buf();
+                self.create(&dir, &name, true, cx);
+            }
             Ok(Ex::Sort { key, reverse }) => {
                 (self.options.sort, self.options.reverse) = (key, reverse);
                 self.reload(cx);
@@ -954,7 +1018,7 @@ impl Filer {
     fn search_from(&mut self, offset: usize, reverse: bool, cx: &mut Context<Self>) {
         let Some(search) = &self.search else { return };
         let pane = &mut self.sides[self.active].pane;
-        let len = pane.entries.len();
+        let len = pane.rows.len();
         if len == 0 {
             return;
         }
@@ -963,7 +1027,7 @@ impl Filer {
         } else {
             pane.cursor + offset
         } % len;
-        match search.find(|ix| &pane.entries[ix].name, len, start, reverse) {
+        match search.find(|ix| &pane.rows[ix].entry.name, len, start, reverse) {
             Some(ix) => pane.move_to(ix),
             None if offset > 0 => self.log(Level::Info, "no match", cx),
             None => {}
@@ -1084,7 +1148,8 @@ impl Filer {
     #[cfg(windows)]
     fn watch_shell_panes(&self) {
         if let Some(menu) = &self.shell_menu {
-            menu.watch_panes(self.sides.each_ref().map(|side| side.pane.dir.as_path()));
+            let dirs = self.sides.iter().flat_map(|side| side.pane.dirs());
+            menu.watch_panes(dirs.cloned().collect());
         }
     }
 

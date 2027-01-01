@@ -6,7 +6,7 @@ use gpui::{
     relative, uniform_list,
 };
 
-use super::{Confirm, Filer, LOG_LINES, MenuOf, Prompt, theme};
+use super::{Confirm, Filer, LOG_LINES, Level, MenuOf, Prompt, theme};
 use crate::core::{
     config::Config, human_size, keymap::Action, names::Rename, ops::Mode, place::Known,
 };
@@ -78,7 +78,8 @@ impl Filer {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let pane = &self.sides[side].pane;
-        let entry = &pane.entries[ix];
+        let row = &pane.rows[ix];
+        let entry = &row.entry;
         let selected = pane.is_selected(ix);
         let cursor = pane.cursor == ix;
         let active = self.active == side;
@@ -118,6 +119,25 @@ impl Filer {
                     .text_color(theme::mark())
                     .children(selected.then_some("*")),
             )
+            .child(
+                div()
+                    .w(px(10.))
+                    .ml(px(self.config.font_size * 1.3) * row.depth as f32)
+                    .flex_none()
+                    .text_color(theme::muted())
+                    .when(entry.is_dir, |arrow| {
+                        arrow.child(if row.open { "▾" } else { "▸" }).on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                if this.prompt.is_none() {
+                                    this.select_row(side, ix, cx);
+                                    this.run(Action::ToggleDirectory, None, window, cx);
+                                }
+                            }),
+                        )
+                    }),
+            )
             .when(self.icons.is_some(), |row| {
                 let size = icon_size(&self.config);
                 let icon = icon.map(|icon| img(icon).size_full());
@@ -133,6 +153,16 @@ impl Filer {
                     .text_color(color)
                     .child(name),
             )
+            .children(row.error.clone().map(|error| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_overflow(TextOverflow::Truncate("…".into()))
+                    .text_color(Level::Error.color())
+                    .child(error)
+            }))
             .children(columns.size.map(|width| {
                 let text = if entry.is_dir {
                     String::new()
@@ -242,6 +272,12 @@ impl Filer {
                     } else {
                         Mode::Copy
                     };
+                    let pane = &this.sides[side].pane;
+                    if mode == Mode::Move && !pane.shows(&pane.dir) {
+                        this.destination_not_ready(cx);
+                        return;
+                    }
+                    let dest = pane.dir.clone();
                     let from = &mut this.sides[drag.side].pane;
                     let sources: Vec<_> = from
                         .targets_at(drag.ix)
@@ -249,8 +285,8 @@ impl Filer {
                         .map(|entry| entry.path.clone())
                         .collect();
                     from.clear_selection();
-                    let known = from.known();
-                    this.transfer(mode, sources, side, known, cx);
+                    let known = from.known(&sources);
+                    this.transfer(mode, sources, side, dest, known, cx);
                 }
             }))
             .on_drop(cx.listener(move |this, paths: &ExternalPaths, _, cx| {
@@ -259,6 +295,7 @@ impl Filer {
                     Mode::Copy,
                     paths.paths().to_vec(),
                     side,
+                    this.sides[side].pane.dir.clone(),
                     Known::default(),
                     cx,
                 );
@@ -289,11 +326,11 @@ impl Filer {
             .child(
                 uniform_list(
                     ("rows", side),
-                    this.pane.entries.len(),
+                    this.pane.rows.len(),
                     cx.processor(move |this, range: Range<usize>, _, cx| {
                         range
                             .map(|ix| {
-                                let entry = &this.sides[side].pane.entries[ix];
+                                let entry = &this.sides[side].pane.rows[ix].entry;
                                 let icon = this.icons.as_mut().and_then(|icons| icons.get(entry));
                                 this.render_row(side, ix, icon, columns, cx)
                             })
@@ -437,7 +474,7 @@ impl Filer {
                     .filter(|entry| !entry.is_dir)
                     .map(|entry| entry.size)
                     .sum();
-                let row = (pane.cursor + 1).min(pane.entries.len());
+                let row = (pane.cursor + 1).min(pane.rows.len());
                 bar.child(div().text_color(theme::accent()).child(mode))
                     .when(!selected.is_empty(), |bar| {
                         bar.child(format!(
@@ -451,7 +488,7 @@ impl Filer {
                     .child(
                         div()
                             .text_color(theme::muted())
-                            .child(format!("{row}/{}", pane.entries.len())),
+                            .child(format!("{row}/{}", pane.rows.len())),
                     )
                     .into_any_element()
             }

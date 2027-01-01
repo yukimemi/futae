@@ -149,6 +149,199 @@ fn leaving_a_directory_puts_the_cursor_on_it(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn files_go_into_directories_opened_in_place(cx: &mut TestAppContext) {
+    let f = fixture();
+    fs::create_dir_all(f.right.join("sub/deep")).unwrap();
+    fs::write(f.right.join("sub/x.txt"), "x").unwrap();
+    let (filer, mut cx) = open(&f, cx);
+    let shown = |side: usize, cx: &VisualTestContext| {
+        filer.read_with(cx, |filer, _| {
+            let rows = filer.sides[side].pane.rows.iter();
+            let rows = rows.map(|row| format!("{}{}", "-".repeat(row.depth), row.entry.name));
+            rows.collect::<Vec<_>>().join(" ")
+        })
+    };
+    // Into the directory the cursor of the other pane is on, as it is open.
+    cx.simulate_keystrokes("tab o");
+    cx.simulate_keystrokes("tab g m");
+    assert_eq!(shown(0, &cx), "b.txt 議事録.txt");
+    assert_eq!(shown(1, &cx), "sub -deep -a.txt -x.txt");
+    // Next to the cursor.
+    cx.simulate_keystrokes("y y tab shift-g p");
+    assert_eq!(shown(1, &cx), "sub -deep -a.txt -b.txt -x.txt");
+    assert_eq!(current(&filer, &cx), "b.txt");
+    cx.simulate_keystrokes("a");
+    cx.simulate_input("new/");
+    cx.simulate_keystrokes("enter");
+    assert!(f.right.join("sub/new").is_dir());
+    assert_eq!(current(&filer, &cx), "new");
+    // The name of the open directory changes, and it stays open.
+    cx.simulate_keystrokes("g g c w");
+    cx.simulate_input("2");
+    cx.simulate_keystrokes("enter");
+    assert_eq!(shown(1, &cx), "sub2 -deep -new -a.txt -b.txt -x.txt");
+    cx.simulate_keystrokes("u");
+    assert_eq!(shown(1, &cx), "sub -deep -new -a.txt -b.txt -x.txt");
+    // What is marked inside a marked directory goes with it.
+    cx.simulate_keystrokes("ctrl-a g c");
+    assert_eq!(names(&f.left), ["b.txt", "sub", "議事録.txt"]);
+    assert_eq!(names(&f.left.join("sub")).len(), 5);
+    // Out of the directory, then out of the pane's.
+    cx.simulate_keystrokes("shift-g h");
+    assert_eq!(shown(1, &cx), "sub");
+    assert_eq!(current(&filer, &cx), "sub");
+    cx.simulate_keystrokes("h");
+    assert_eq!(current(&filer, &cx), "right");
+}
+
+#[gpui::test]
+fn moving_into_an_open_directory_rejects_replacement_before_confirmation(cx: &mut TestAppContext) {
+    let f = fixture();
+    let dest = f.right.join("sub");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("a.txt"), "existing").unwrap();
+    let (filer, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("tab o");
+    cx.simulate_keystrokes("tab g m");
+    assert!(filer.read_with(&cx, |filer, _| {
+        matches!(
+            filer.prompt,
+            Some(Prompt::Confirm(Confirm::Conflict { .. }))
+        )
+    }));
+
+    fs::rename(&dest, f.right.join("old")).unwrap();
+    fs::create_dir(&dest).unwrap();
+    cx.simulate_keystrokes("b");
+    assert!(dest.join("a.txt").symlink_metadata().is_err());
+    assert_eq!(fs::read_to_string(f.left.join("a.txt")).unwrap(), "a.txt");
+}
+
+#[gpui::test]
+fn moving_into_an_unlisted_directory_requires_retry(cx: &mut TestAppContext) {
+    for paste in [false, true] {
+        let f = fixture();
+        let dest = f.right.join("sub");
+        fs::create_dir(&dest).unwrap();
+        let (filer, mut cx) = open(&f, cx);
+        cx.simulate_keystrokes("space space");
+        if paste {
+            cx.simulate_keystrokes("d d tab");
+        }
+
+        // Hold back the expanded listing and replace the destination before any probe can run.
+        filer.update(&mut cx, |filer, _| {
+            assert!(filer.sides[1].pane.toggle_open());
+        });
+        let old = f.right.join("old");
+        fs::rename(&dest, &old).unwrap();
+        fs::create_dir(&dest).unwrap();
+        let keys = if paste { "p" } else { "g m" };
+        cx.simulate_keystrokes(keys);
+        assert!(names(&old).is_empty());
+        assert!(names(&dest).is_empty());
+        assert_eq!(names(&f.left), ["a.txt", "b.txt", "議事録.txt"]);
+
+        // Reading the replacement is not consent to move into it; a fresh command is needed.
+        cx.simulate_keystrokes("ctrl-l");
+        assert!(names(&dest).is_empty());
+        cx.simulate_keystrokes(keys);
+        assert_eq!(names(&dest), ["a.txt", "b.txt"]);
+        assert_eq!(names(&f.left), ["議事録.txt"]);
+    }
+}
+
+#[cfg(any(unix, windows))]
+#[gpui::test]
+fn marked_paths_through_directory_links_transfer_independently(cx: &mut TestAppContext) {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as symlink_dir;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir;
+
+    for (nested, keys, moves) in [
+        (false, "g c", false),
+        (false, "g m", true),
+        (false, "d tab p", true),
+        (true, "g c", false),
+        (true, "g m", true),
+        (true, "d d tab p", true),
+    ] {
+        let f = fixture();
+        let target = f.root.path().join("target");
+        let relative_link = if nested { "dir/link" } else { "link" };
+        let link = f.left.join(relative_link);
+        if nested {
+            fs::create_dir(f.left.join("dir")).unwrap();
+            fs::write(f.left.join("dir/ordinary"), "goes with dir").unwrap();
+        }
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("child"), "selected through the link").unwrap();
+        let created = symlink_dir(&target, &link);
+        #[cfg(windows)]
+        if created
+            .as_ref()
+            .is_err_and(|e| e.raw_os_error() == Some(1314))
+        {
+            eprintln!("Skipping directory symlink test: symlink creation needs Developer Mode");
+            return;
+        }
+        created.unwrap();
+
+        let (filer, mut cx) = open(&f, cx);
+        cx.simulate_keystrokes("o");
+        if nested {
+            cx.simulate_keystrokes("j o");
+            cx.simulate_keystrokes("g g space j space");
+        } else {
+            cx.simulate_keystrokes("v j");
+            assert_eq!(current(&filer, &cx), "child", "{keys}");
+        }
+        cx.simulate_keystrokes(keys);
+        let result = f.right.join(relative_link).symlink_metadata();
+        assert!(
+            result.is_ok_and(|metadata| metadata.is_symlink()),
+            "{relative_link}, {keys}: {:?}",
+            filer.read_with(&cx, |filer, _| {
+                filer
+                    .log
+                    .lines
+                    .iter()
+                    .map(|line| line.text.clone())
+                    .collect::<Vec<_>>()
+            })
+        );
+        assert_eq!(
+            fs::read_to_string(f.right.join("child")).unwrap(),
+            "selected through the link"
+        );
+        if nested {
+            assert_eq!(names(&f.right.join("dir")), ["link", "ordinary"]);
+        }
+        assert_eq!(link.exists(), !moves);
+        assert_eq!(target.join("child").exists(), !moves);
+    }
+}
+
+#[gpui::test]
+fn the_other_pane_shows_the_same_row_of_the_tree(cx: &mut TestAppContext) {
+    let f = fixture();
+    fs::create_dir(f.left.join("sub")).unwrap();
+    fs::write(f.left.join("sub/x.txt"), "x").unwrap();
+    let (filer, mut cx) = open(&f, cx);
+    cx.simulate_keystrokes("g g o");
+    cx.simulate_keystrokes("j g o tab");
+    assert_eq!(current(&filer, &cx), "x.txt");
+    cx.simulate_keystrokes("z shift-m");
+    assert_eq!(current(&filer, &cx), "sub");
+    let arrow = cx.debug_bounds("side-1").unwrap().origin + point(px(28.), px(42.));
+    cx.simulate_click(arrow, Modifiers::none());
+    cx.run_until_parked();
+    cx.simulate_keystrokes("j");
+    assert_eq!(current(&filer, &cx), "x.txt");
+}
+
+#[gpui::test]
 fn a_directory_deleted_elsewhere_falls_back_to_its_parent(cx: &mut TestAppContext) {
     let f = fixture();
     let (filer, mut cx) = open(&f, cx);
@@ -215,7 +408,7 @@ fn background_refresh_does_not_expand_a_visual_rename(cx: &mut TestAppContext) {
     cx.run_until_parked();
 
     filer.read_with(&cx, |filer, _| {
-        assert_eq!(&*filer.sides[1].pane.entries[0].name, "pasted.txt");
+        assert_eq!(&*filer.sides[1].pane.rows[0].entry.name, "pasted.txt");
     });
     cx.simulate_keystrokes("shift-r");
     cx.run_until_parked();
@@ -229,7 +422,7 @@ fn background_refresh_does_not_expand_a_visual_rename(cx: &mut TestAppContext) {
             .join("rename.txt");
         let text = fs::read_to_string(file).unwrap();
         assert_eq!(text.lines().collect::<Vec<_>>(), ["a.txt", "b.txt"]);
-        assert_eq!(&*filer.sides[0].pane.entries[0].name, "0.txt");
+        assert_eq!(&*filer.sides[0].pane.rows[0].entry.name, "0.txt");
     });
 }
 

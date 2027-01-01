@@ -72,9 +72,8 @@ impl Filer {
                             this.options.hidden = true;
                             this.reload_side(1 - side, cx);
                         }
-                        let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                         if let Some(dir) = path.parent() {
-                            this.load(side, dir.to_path_buf(), name, cx);
+                            this.load(side, dir.to_path_buf(), Some(path), cx);
                         }
                     }
                     Err(error) => this.log(Level::Error, format!("{command}: {error}"), cx),

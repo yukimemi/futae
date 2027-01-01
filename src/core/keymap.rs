@@ -28,8 +28,10 @@ actions! {
     PageUp "page-up" ["<C-b>", "<PageUp>"] "Move up a page";
     Top "top" ["gg", "<Home>"] "Go to the first row, or to row [count]";
     Bottom "bottom" ["G", "<End>"] "Go to the last row, or to row [count]";
-    Parent "parent" ["h", "<Left>", "<Backspace>"] "Go to the parent directory";
+    Parent "parent" ["h", "<Left>", "<Backspace>"] "Close the directory opened with o, or go to the parent directory";
     Enter "enter" ["l", "<Right>", "<Enter>"] "Enter the directory or open the file";
+    ToggleDirectory "toggle-directory" ["o"] "Open the directory in place, as a tree, or close it";
+    CloseAll "close-all" ["zM"] "Close all directories opened in place";
     SwitchPane "switch-pane" ["<Tab>", "<C-w>w", "<C-w><C-w>", "<C-w>h", "<C-w>l"] "Switch to the other pane";
     SyncOther "sync-other" ["go"] "Show this directory in the other pane";
     SwapPanes "swap-panes" ["<C-w>x"] "Swap the panes";
@@ -46,7 +48,7 @@ actions! {
     Escape "escape" ["<Esc>"] "Leave the range, then clear the marks";
     Yank "yank" ["yy"] "Copy the files, to be pasted with p";
     Cut "cut" ["dd"] "Cut the files, to be moved with p";
-    Paste "paste" ["p"] "Paste into this directory";
+    Paste "paste" ["p"] "Paste into this directory, or the one opened in place around the cursor";
     CopyToOther "copy-to-other" ["gc"] "Copy to the other pane";
     MoveToOther "move-to-other" ["gm"] "Move to the other pane";
     Trash "trash" ["D"] "Move to the trash";

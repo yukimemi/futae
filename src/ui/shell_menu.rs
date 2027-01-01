@@ -84,8 +84,8 @@ impl ShellMenu {
         self.post(WM_SHOW_MENU, request);
     }
 
-    pub(super) fn watch_panes(&self, dirs: [&Path; 2]) {
-        self.post(WM_WATCH_PANES, dirs.map(Path::to_path_buf));
+    pub(super) fn watch_panes(&self, dirs: Vec<PathBuf>) {
+        self.post(WM_WATCH_PANES, dirs);
     }
 
     fn post<T>(&self, message: u32, payload: T) {
@@ -178,7 +178,7 @@ unsafe extern "system" fn window_proc(
                 LRESULT(0)
             }
             WM_WATCH_PANES => {
-                let dirs = Box::from_raw(lparam.0 as *mut [PathBuf; 2]);
+                let dirs = Box::from_raw(lparam.0 as *mut Vec<PathBuf>);
                 watch_panes(hwnd, *dirs);
                 LRESULT(0)
             }
@@ -254,7 +254,7 @@ impl Drop for Menu {
 }
 
 /// Keep each displayed directory subscribed independently: a Paste can outlive its menu.
-unsafe fn watch_panes(hwnd: HWND, dirs: [PathBuf; 2]) {
+unsafe fn watch_panes(hwnd: HWND, dirs: Vec<PathBuf>) {
     WATCHES.with_borrow_mut(|watches| {
         watches.retain(|(dir, registration)| {
             let keep = dirs.contains(dir);

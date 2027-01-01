@@ -9,6 +9,7 @@ A keyboard-driven two-pane file manager with vim keys, for Windows, macOS and Li
 The screen is two file lists and a log, in the tradition of あふｗ. The keys follow vim and [vifm](https://vifm.info/).
 
 - **Two lists, nothing else.** No parent column and no permanent preview: name, size and date get all the room.
+- **A tree where you want one.** `o` opens a directory in place, in either pane, and files can be copied and moved right into it.
 - **Careful with files.** Copies get their real name only once they are complete, existing files are never overwritten, and `u` undoes copies, moves, renames and trashing. Renaming, moving and undoing are refused in a directory that another program has replaced meanwhile.
 - **A preview when you ask for it.** `w` shows the text, image or directory under the cursor in place of the other pane. The images next to it are read ahead.
 - **Explorer's icons**, including those of each program (Windows). Other systems get plain file and folder icons.
@@ -48,6 +49,7 @@ Without directories futae opens the ones in the config, or the ones that were op
 | Key | Action |
 | --- | --- |
 | `h` `j` `k` `l` | Parent, down, up, enter or open |
+| `o` `zM` | Open or close the directory in place, close all of them. `h` inside one closes it too |
 | `gg` `G` `5G` `3j` | First row, last row, row 5, three down |
 | `Tab` | Other pane |
 | `ma` `'a` | Bookmark this directory as `a`, go to bookmark `a`. `'` alone lists them |
@@ -73,9 +75,11 @@ Without directories futae opens the ones in the config, or the ones that were op
 
 Commands: `:cd DIR`, `:mkdir NAME`, `:sort name|ext|size|time` (with `!` reversed), `:delete` (for good, after asking), `:delmarks LETTERS` (removes bookmarks), `:q`, `:q!`.
 
-Dragging to the other pane copies; hold `Shift` when dropping to move. Dragging to other programs always offers a copy.
+With directories opened in place, `p`, `a`, `:mkdir`, `gc` and `gm` put files next to the cursor, or into the directory it is on if that is open. For `gc` and `gm` that is the cursor of the other pane. A directory that is marked takes along what is marked inside it; only for `R` each has a name of its own. `Ctrl-a` doesn't mark what an opened link leads to.
 
-The preview takes the place of the other pane, but `gc` and `gm` still go to that pane's directory. It reads UTF-8, UTF-16, Shift_JIS and EUC-JP text, and doesn't download files that are only online, as in OneDrive. Images can be JPEG, PNG, WebP, GIF, BMP, TIFF, ICO, SVG and HEIC/HEIF; HEIC needs no codec from the system.
+Dragging to the other pane copies; hold `Shift` when dropping to move. Dropped files go to the directory at the top of the pane. Dragging to other programs always offers a copy.
+
+The preview takes the place of the other pane, but `gc` and `gm` still go there. It reads UTF-8, UTF-16, Shift_JIS and EUC-JP text, and doesn't download files that are only online, as in OneDrive. Images can be JPEG, PNG, WebP, GIF, BMP, TIFF, ICO, SVG and HEIC/HEIF; HEIC needs no codec from the system.
 
 `R` opens the names in your editor, one per line. Edit them and save the file: futae lists the changes and asks before it renames. Keep one line per file; swapping names is fine, and `u` brings all of them back. The editor is `editor` from the config, or `VISUAL` or `EDITOR`, or the default program for text files. On macOS and Linux, an editor that runs in a terminal has to be started in one, for example `editor = ["wezterm", "start", "--", "nvim"]`.
 
@@ -141,7 +145,7 @@ The command is run by `cmd` on Windows and `sh` elsewhere. `terminal` sets the p
 
 ### Keys
 
-Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `file-manager` `context-menu` `folder-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `log` `help` `quit`.
+Action names: `down` `up` `half-page-down` `half-page-up` `page-down` `page-up` `top` `bottom` `parent` `enter` `toggle-directory` `close-all` `switch-pane` `sync-other` `swap-panes` `only` `split` `preview` `preview-down` `preview-up` `goto-bookmark` `set-bookmark` `mark` `mark-all` `visual` `escape` `yank` `cut` `paste` `copy-to-other` `move-to-other` `trash` `undo` `rename` `rename-in-editor` `create` `edit` `file-manager` `context-menu` `folder-menu` `search` `search-next` `search-previous` `command-line` `toggle-hidden` `reload` `cancel-job` `log` `help` `quit`.
 
 ## Use from an editor
 
