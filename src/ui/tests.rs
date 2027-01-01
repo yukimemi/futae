@@ -68,6 +68,44 @@ fn marked_files_go_to_the_other_pane_and_undo_brings_moves_back(cx: &mut TestApp
 }
 
 #[gpui::test]
+fn paths_and_names_go_to_the_clipboard(cx: &mut TestAppContext) {
+    let f = fixture();
+    fs::create_dir(f.left.join("dir")).unwrap();
+    fs::write(f.left.join("dir").join("x.txt"), "").unwrap();
+    let (_, mut cx) = open(&f, cx);
+    let copied = |cx: &mut VisualTestContext, keys: &str| {
+        cx.simulate_keystrokes(keys);
+        #[allow(deprecated)]
+        let item = cx.update(|_, cx| cx.read_from_clipboard());
+        item.unwrap().text().unwrap()
+    };
+    let shown = |path: PathBuf| path.display().to_string();
+    let (left, dir) = (shown(f.left.clone()), shown(f.left.join("dir")));
+
+    cx.simulate_keystrokes("shift-g");
+    assert_eq!(copied(&mut cx, "y p"), shown(f.left.join("議事録.txt")));
+    assert_eq!(copied(&mut cx, "y n"), "議事録.txt");
+    assert_eq!(copied(&mut cx, "y d"), left);
+
+    // A directory and a file in it are both marked.
+    cx.simulate_keystrokes("g g o");
+    let paths = [
+        dir.clone(),
+        shown(f.left.join("dir").join("x.txt")),
+        shown(f.left.join("a.txt")),
+    ];
+    assert_eq!(copied(&mut cx, "g g v j j v y p"), paths.join("\n"));
+    assert_eq!(copied(&mut cx, "g g v j j v y n"), "dir\nx.txt\na.txt");
+    assert_eq!(copied(&mut cx, "g g v j j v y d"), format!("{left}\n{dir}"));
+
+    // Nothing to name in an empty directory, but it has a path.
+    let right = shown(f.right.clone());
+    cx.simulate_keystrokes("tab");
+    assert_eq!(copied(&mut cx, "y d"), right);
+    assert_eq!(copied(&mut cx, "y p"), right, "left as it was");
+}
+
+#[gpui::test]
 fn cut_moves_only_when_pasted(cx: &mut TestAppContext) {
     let f = fixture();
     let (_, mut cx) = open(&f, cx);

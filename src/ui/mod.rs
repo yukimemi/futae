@@ -25,8 +25,8 @@ use std::{
 
 use async_channel::Receiver;
 use gpui::{
-    Context, Entity, FocusHandle, KeyDownEvent, ScrollStrategy, SharedString, Subscription, Task,
-    UniformListScrollHandle, Window, prelude::*,
+    ClipboardItem, Context, Entity, FocusHandle, KeyDownEvent, ScrollStrategy, SharedString,
+    Subscription, Task, UniformListScrollHandle, Window, prelude::*,
 };
 
 use crate::core::{
@@ -633,6 +633,9 @@ impl Filer {
             Action::PreviewUp => self.scroll_preview(-times),
             Action::Yank => self.fill_register(Mode::Copy, cx),
             Action::Cut => self.fill_register(Mode::Move, cx),
+            Action::CopyPath | Action::CopyName | Action::CopyDirectory => {
+                self.copy_text(action, cx);
+            }
             Action::Paste => self.paste(cx),
             Action::CopyToOther => self.send_to_other(Mode::Copy, cx),
             Action::MoveToOther => self.send_to_other(Mode::Move, cx),
@@ -754,6 +757,45 @@ impl Filer {
         );
         let known = self.sides[self.active].pane.known(&paths);
         self.register = Some(Register { mode, paths, known });
+    }
+
+    /// Puts paths or names on the clipboard, one per line in the order shown. Unlike for an
+    /// operation on files, what is marked inside a marked directory counts too.
+    fn copy_text(&mut self, action: Action, cx: &mut Context<Self>) {
+        let pane = &mut self.sides[self.active].pane;
+        let mut entries: Vec<_> = pane.marked().map(|row| &row.entry).collect();
+        if entries.is_empty() {
+            entries.extend(pane.current());
+        }
+        let mut lines: Vec<String> = entries
+            .into_iter()
+            .map(|entry| match action {
+                Action::CopyName => entry.name.to_string(),
+                Action::CopyDirectory => {
+                    let dir = entry.path.parent().unwrap_or(&pane.dir);
+                    dir.display().to_string()
+                }
+                _ => entry.path.display().to_string(),
+            })
+            .collect();
+        if action == Action::CopyDirectory {
+            if lines.is_empty() {
+                // An empty directory has a path too.
+                lines.push(pane.dir.display().to_string());
+            }
+            let mut seen = HashSet::new();
+            lines.retain(|line| seen.insert(line.clone()));
+        }
+        pane.clear_selection();
+        let copied = match &*lines {
+            [] => return,
+            [line] => format!("copied {line}"),
+            lines => format!("copied {} lines", lines.len()),
+        };
+        // The new name doesn't exist in the gpui release the crates.io build uses.
+        #[allow(deprecated)]
+        cx.write_to_clipboard(ClipboardItem::new_string(lines.join("\n")));
+        self.log(Level::Info, copied, cx);
     }
 
     fn transfer_destination(&self, side: usize, mode: Mode) -> Option<PathBuf> {
