@@ -272,6 +272,12 @@ impl Filer {
                     } else {
                         Mode::Copy
                     };
+                    let pane = &this.sides[side].pane;
+                    if mode == Mode::Move && !pane.shows(&pane.dir) {
+                        this.destination_not_ready(cx);
+                        return;
+                    }
+                    let dest = pane.dir.clone();
                     let from = &mut this.sides[drag.side].pane;
                     let sources: Vec<_> = from
                         .targets_at(drag.ix)
@@ -280,7 +286,6 @@ impl Filer {
                         .collect();
                     from.clear_selection();
                     let known = from.known(&sources);
-                    let dest = this.sides[side].pane.dir.clone();
                     this.transfer(mode, sources, side, dest, known, cx);
                 }
             }))

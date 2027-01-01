@@ -766,7 +766,7 @@ impl Filer {
     fn destination_not_ready(&mut self, cx: &mut Context<Self>) {
         self.log(
             Level::Error,
-            "move not started: the destination has not been listed yet",
+            "move not started: the destination is still being read, or can't be read",
             cx,
         );
     }
