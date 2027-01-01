@@ -39,7 +39,7 @@ use crate::core::{
     names,
     ops::{self, Conflict, Job, Mode, Report, Undo},
     pane::{ListOptions, Pane},
-    place::{self, Known},
+    place::Known,
     search::{self, Search},
     tree::{self, Listed, Row},
 };
@@ -754,15 +754,35 @@ impl Filer {
         self.register = Some(Register { mode, paths, known });
     }
 
+    fn transfer_destination(&self, side: usize, mode: Mode) -> Option<PathBuf> {
+        let pane = &self.sides[side].pane;
+        let dest = pane.destination();
+        // Before the expanded rows arrive, we have no identity for the displayed destination.
+        (mode != Mode::Move || pane.shows(dest)).then(|| dest.to_path_buf())
+    }
+
+    fn destination_not_ready(&mut self, cx: &mut Context<Self>) {
+        self.log(
+            Level::Error,
+            "move not started: the destination has not been listed yet",
+            cx,
+        );
+    }
+
     fn paste(&mut self, cx: &mut Context<Self>) {
         let Some(register) = &self.register else {
             self.log(Level::Info, "nothing to paste; yy copies and dd cuts", cx);
             return;
         };
-        let (mode, known) = (register.mode, register.known.clone());
+        let mode = register.mode;
+        let Some(dest) = self.transfer_destination(self.active, mode) else {
+            self.destination_not_ready(cx);
+            return;
+        };
+        let known = register.known.clone();
         let mut sources: Vec<_> = register.paths.iter().cloned().collect();
         if mode == Mode::Move {
-            // Keep name order, except that paths through a selected link must move before it.
+            // Keep name order, except that descendants selected through a link must move first.
             sources.sort_unstable_by(|a, b| match a.cmp(b) {
                 Ordering::Less if b.starts_with(a) => Ordering::Greater,
                 Ordering::Greater if a.starts_with(b) => Ordering::Less,
@@ -772,15 +792,17 @@ impl Filer {
         } else {
             sources.sort_unstable();
         }
-        let dest = self.sides[self.active].pane.destination().to_path_buf();
         self.transfer(mode, sources, self.active, dest, known, cx);
     }
 
     fn send_to_other(&mut self, mode: Mode, cx: &mut Context<Self>) {
+        let other = 1 - self.active;
+        let Some(dest) = self.transfer_destination(other, mode) else {
+            self.destination_not_ready(cx);
+            return;
+        };
         let sources = self.take_targets();
         let known = self.sides[self.active].pane.known(&sources);
-        let other = 1 - self.active;
-        let dest = self.sides[other].pane.destination().to_path_buf();
         self.transfer(mode, sources, other, dest, known, cx);
     }
 
@@ -798,22 +820,13 @@ impl Filer {
         if sources.is_empty() {
             return;
         }
-        let pane = &self.sides[side].pane;
-        let number = pane.number(&dest);
-        let unlisted = !pane.shows(&dest);
+        known.add(&dest, self.sides[side].pane.number(&dest));
         let check = cx.background_executor().spawn(async move {
-            // Opening a directory retargets transfers before its listing arrives.
-            let number = if mode == Mode::Move && unlisted {
-                place::of_dir(&dest)
-            } else {
-                number
-            };
-            known.add(&dest, number);
             let conflicts = ops::taken(&sources, &dest);
-            (sources, dest, conflicts, known)
+            (sources, dest, conflicts)
         });
         cx.spawn(async move |this, cx| {
-            let (sources, dest, conflicts, known) = check.await;
+            let (sources, dest, conflicts) = check.await;
             this.update(cx, |this, cx| {
                 if conflicts.is_empty() {
                     this.jobs.push(Job::Transfer {

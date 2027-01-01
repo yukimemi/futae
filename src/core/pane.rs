@@ -388,28 +388,27 @@ impl Pane {
         if self.marks.is_empty() && self.visual_anchor.is_none() {
             return Vec::new();
         }
-        let mut selected: Vec<&Entry> = Vec::new();
-        let mut links: Vec<&Row> = Vec::new();
-        for row in self.marked() {
-            while let Some(link) = links.last()
-                && !row.entry.path.starts_with(&link.entry.path)
+        let mut selected = Vec::new();
+        // (depth, whether descendants are already covered, entry to emit on leaving).
+        let mut scopes: Vec<(usize, bool, Option<&Entry>)> = Vec::new();
+        for (ix, row) in self.rows.iter().enumerate() {
+            while let Some(&(depth, _, entry)) = scopes.last()
+                && depth >= row.depth
             {
-                selected.push(&link.entry);
-                links.pop();
+                selected.extend(entry);
+                scopes.pop();
             }
-            let inside = selected.last().is_some_and(|last| {
-                last.is_dir && !last.is_link && row.entry.path.starts_with(&last.path)
-            });
-            if !inside {
-                if row.open && row.entry.is_link {
-                    // Moving the link first would make the selected paths through it disappear.
-                    links.push(row);
-                } else {
-                    selected.push(&row.entry);
-                }
+            let covered = scopes.last().is_some_and(|&(_, covered, _)| covered);
+            let entry = (!covered && self.is_selected(ix)).then_some(&row.entry);
+            if row.open && (row.entry.is_link || entry.is_some()) {
+                // Even an unmarked link breaks coverage. Move any separately selected
+                // descendants first, while their paths through the directory still exist.
+                scopes.push((row.depth, !row.entry.is_link, entry));
+            } else {
+                selected.extend(entry);
             }
         }
-        selected.extend(links.into_iter().rev().map(|row| &row.entry));
+        selected.extend(scopes.into_iter().rev().filter_map(|(_, _, entry)| entry));
         selected
     }
 }
