@@ -15,6 +15,7 @@ mod theme;
 
 use std::{
     borrow::Cow,
+    cmp::Ordering,
     collections::HashSet,
     io,
     path::{Path, PathBuf},
@@ -38,7 +39,7 @@ use crate::core::{
     names,
     ops::{self, Conflict, Job, Mode, Report, Undo},
     pane::{ListOptions, Pane},
-    place::Known,
+    place::{self, Known},
     search::{self, Search},
     tree::{self, Listed, Row},
 };
@@ -760,9 +761,16 @@ impl Filer {
         };
         let (mode, known) = (register.mode, register.known.clone());
         let mut sources: Vec<_> = register.paths.iter().cloned().collect();
-        sources.sort();
         if mode == Mode::Move {
+            // Keep name order, except that paths through a selected link must move before it.
+            sources.sort_unstable_by(|a, b| match a.cmp(b) {
+                Ordering::Less if b.starts_with(a) => Ordering::Greater,
+                Ordering::Greater if a.starts_with(b) => Ordering::Less,
+                order => order,
+            });
             self.register = None;
+        } else {
+            sources.sort_unstable();
         }
         let dest = self.sides[self.active].pane.destination().to_path_buf();
         self.transfer(mode, sources, self.active, dest, known, cx);
@@ -790,13 +798,22 @@ impl Filer {
         if sources.is_empty() {
             return;
         }
-        known.add(&dest, self.sides[side].pane.number(&dest));
+        let pane = &self.sides[side].pane;
+        let number = pane.number(&dest);
+        let unlisted = !pane.shows(&dest);
         let check = cx.background_executor().spawn(async move {
+            // Opening a directory retargets transfers before its listing arrives.
+            let number = if mode == Mode::Move && unlisted {
+                place::of_dir(&dest)
+            } else {
+                number
+            };
+            known.add(&dest, number);
             let conflicts = ops::taken(&sources, &dest);
-            (sources, dest, conflicts)
+            (sources, dest, conflicts, known)
         });
         cx.spawn(async move |this, cx| {
-            let (sources, dest, conflicts) = check.await;
+            let (sources, dest, conflicts, known) = check.await;
             this.update(cx, |this, cx| {
                 if conflicts.is_empty() {
                     this.jobs.push(Job::Transfer {

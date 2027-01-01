@@ -22,6 +22,7 @@ pub struct Entry {
     pub name: Arc<str>,
     pub path: PathBuf,
     pub is_dir: bool,
+    is_link: bool,
     pub size: u64,
     pub modified: Option<SystemTime>,
 }
@@ -62,12 +63,14 @@ pub fn list(dir: &Path, options: ListOptions) -> io::Result<Vec<Entry>> {
             let path = entry.path();
             // A link to a directory is entered like one.
             // Its size and time are the target's too, or changes to that would go unnoticed.
-            let target = metadata.is_symlink().then(|| fs::metadata(&path).ok());
+            let is_link = metadata.is_symlink();
+            let target = is_link.then(|| fs::metadata(&path).ok());
             let metadata = target.flatten().unwrap_or(metadata);
             Some(Entry {
                 name,
                 path,
                 is_dir: metadata.is_dir(),
+                is_link,
                 size: metadata.len(),
                 modified: metadata.modified().ok(),
             })
@@ -380,21 +383,33 @@ impl Pane {
             .map(|(_, row)| row)
     }
 
-    /// Of those, the ones that are not in another one, as they go with that.
+    /// Of those, the ones that do not already go with a marked directory.
     pub fn selected(&self) -> Vec<&Entry> {
         if self.marks.is_empty() && self.visual_anchor.is_none() {
             return Vec::new();
         }
         let mut selected: Vec<&Entry> = Vec::new();
+        let mut links: Vec<&Row> = Vec::new();
         for row in self.marked() {
-            // What is in a directory comes right after it.
-            let inside = selected
-                .last()
-                .is_some_and(|last| last.is_dir && row.entry.path.starts_with(&last.path));
+            while let Some(link) = links.last()
+                && !row.entry.path.starts_with(&link.entry.path)
+            {
+                selected.push(&link.entry);
+                links.pop();
+            }
+            let inside = selected.last().is_some_and(|last| {
+                last.is_dir && !last.is_link && row.entry.path.starts_with(&last.path)
+            });
             if !inside {
-                selected.push(&row.entry);
+                if row.open && row.entry.is_link {
+                    // Moving the link first would make the selected paths through it disappear.
+                    links.push(row);
+                } else {
+                    selected.push(&row.entry);
+                }
             }
         }
+        selected.extend(links.into_iter().rev().map(|row| &row.entry));
         selected
     }
 }

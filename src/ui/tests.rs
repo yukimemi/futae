@@ -194,6 +194,84 @@ fn files_go_into_directories_opened_in_place(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn moving_into_an_open_directory_rejects_replacement_before_confirmation(cx: &mut TestAppContext) {
+    let f = fixture();
+    let dest = f.right.join("sub");
+    fs::create_dir(&dest).unwrap();
+    fs::write(dest.join("a.txt"), "existing").unwrap();
+    let (filer, mut cx) = open(&f, cx);
+    // Leave the old rows in place to simulate sending before the expanded listing arrives.
+    filer.update(&mut cx, |filer, _| {
+        assert!(filer.sides[1].pane.toggle_open());
+    });
+    cx.simulate_keystrokes("g m");
+    assert!(filer.read_with(&cx, |filer, _| {
+        matches!(
+            filer.prompt,
+            Some(Prompt::Confirm(Confirm::Conflict { .. }))
+        )
+    }));
+
+    fs::rename(&dest, f.right.join("old")).unwrap();
+    fs::create_dir(&dest).unwrap();
+    cx.simulate_keystrokes("b");
+    assert!(dest.join("a.txt").symlink_metadata().is_err());
+    assert_eq!(fs::read_to_string(f.left.join("a.txt")).unwrap(), "a.txt");
+}
+
+#[cfg(any(unix, windows))]
+#[gpui::test]
+fn marked_directory_link_and_child_transfer_independently(cx: &mut TestAppContext) {
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as symlink_dir;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir;
+
+    for (keys, moves) in [("g c", false), ("g m", true), ("d tab p", true)] {
+        let f = fixture();
+        let target = f.root.path().join("target");
+        let link = f.left.join("link");
+        fs::create_dir(&target).unwrap();
+        fs::write(target.join("child"), "selected through the link").unwrap();
+        let created = symlink_dir(&target, &link);
+        #[cfg(windows)]
+        if created
+            .as_ref()
+            .is_err_and(|e| e.raw_os_error() == Some(1314))
+        {
+            eprintln!("Skipping directory symlink test: symlink creation needs Developer Mode");
+            return;
+        }
+        created.unwrap();
+
+        let (filer, mut cx) = open(&f, cx);
+        cx.simulate_keystrokes("o");
+        cx.simulate_keystrokes("v j");
+        assert_eq!(current(&filer, &cx), "child", "{keys}");
+        cx.simulate_keystrokes(keys);
+        let result = f.right.join("link").symlink_metadata();
+        assert!(
+            result.is_ok_and(|metadata| metadata.is_symlink()),
+            "{keys}: {:?}",
+            filer.read_with(&cx, |filer, _| {
+                filer
+                    .log
+                    .lines
+                    .iter()
+                    .map(|line| line.text.clone())
+                    .collect::<Vec<_>>()
+            })
+        );
+        assert_eq!(
+            fs::read_to_string(f.right.join("child")).unwrap(),
+            "selected through the link"
+        );
+        assert_eq!(link.exists(), !moves);
+        assert_eq!(target.join("child").exists(), !moves);
+    }
+}
+
+#[gpui::test]
 fn the_other_pane_shows_the_same_row_of_the_tree(cx: &mut TestAppContext) {
     let f = fixture();
     fs::create_dir(f.left.join("sub")).unwrap();
