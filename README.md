@@ -57,7 +57,7 @@ Without directories futae opens the ones in the config, or the ones that were op
 | `J` `K` | Scroll the preview |
 | `Space` `v` `Ctrl-a` | Mark, mark a range, mark everything |
 | `yy` `dd` `p` | Copy, cut, paste. Cut files stay where they are until pasted |
-| `yp` `yn` `yd` | Copy the full path, the name, or the path of the directory it is in to the clipboard. One line for each marked file; end a range with `v` first, as `y` alone copies the files in it |
+| `yp` `yn` `yd` | Copy the full path, the name, or the path of the directory it is in to the clipboard. With several marked, `yp` and `yn` copy a line for each, `yd` one for each different directory. End a range with `v` first, as `y` alone copies the files in it |
 | `gc` `gm` | Copy or move to the other pane |
 | `D` | Move to the trash |
 | `u` | Undo the last file operation |

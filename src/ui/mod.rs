@@ -759,8 +759,9 @@ impl Filer {
         self.register = Some(Register { mode, paths, known });
     }
 
-    /// Puts paths or names on the clipboard, one per line in the order shown. Unlike for an
-    /// operation on files, what is marked inside a marked directory counts too.
+    /// Puts paths or names on the clipboard, one per line in the order shown, but the same
+    /// directory only once. Unlike for an operation on files, what is marked inside a marked
+    /// directory counts too.
     fn copy_text(&mut self, action: Action, cx: &mut Context<Self>) {
         let pane = &mut self.sides[self.active].pane;
         let mut entries: Vec<_> = pane.marked().map(|row| &row.entry).collect();
