@@ -42,7 +42,10 @@ struct Request {
 enum Call {
     Hello,
     /// `root` and a row's `path` are null when they aren't valid Unicode, since JSON can't carry
-    /// them exactly.
+    /// them exactly. Show the rows of the tree requested last, even if an earlier one is answered
+    /// after it: renames and moves are refused in directories replaced since those were read.
+    /// Which rows a request was made from isn't known, so one that crosses the answer to a tree
+    /// goes by that answer.
     Tree {
         root: PathBuf,
         #[serde(default)]
@@ -68,7 +71,9 @@ enum Call {
     Trash {
         paths: Vec<PathBuf>,
     },
-    /// Without `conflict` nothing happens if names are taken; the reply lists them.
+    /// Without `conflict` nothing happens if names are taken; the reply lists them. A link in
+    /// `sources` is copied itself. Outside of Windows, with a trailing `/` it is the directory the
+    /// link leads to.
     Transfer {
         mode: Mode,
         sources: Vec<PathBuf>,
@@ -100,8 +105,8 @@ struct State {
     /// The requests the jobs in the queue came from.
     requests: VecDeque<u64>,
     undo: Vec<Undo>,
-    /// The directories as the trees in the client have them.
-    listed: HashMap<PathBuf, Number>,
+    /// The latest answered tree request per directory, with its number if still known.
+    listed: HashMap<PathBuf, (u64, Option<Number>)>,
 }
 
 struct Server<W> {
@@ -142,8 +147,10 @@ pub fn run(config: Config, input: impl BufRead, output: impl Write + Send + 'sta
 
     let mut input = input;
     let mut line = Vec::new();
+    let mut order = 0;
     let read = loop {
         line.clear();
+        order += 1;
         match input.read_until(b'\n', &mut line) {
             Ok(0) => break Ok(()),
             Ok(_) => {}
@@ -159,9 +166,9 @@ pub fn run(config: Config, input: impl BufRead, output: impl Write + Send + 'sta
                 ) =>
             {
                 let server = server.clone();
-                thread::spawn(move || server.answer(id, call));
+                thread::spawn(move || server.answer(order, id, call));
             }
-            Ok(Request { id, call }) => server.answer(id, call),
+            Ok(Request { id, call }) => server.answer(order, id, call),
             Err(error) => {
                 let id = serde_json::from_slice::<Value>(&line)
                     .ok()
@@ -196,22 +203,11 @@ impl<W: Write> Server<W> {
             .ok();
     }
 
-    fn answer(&self, id: u64, call: Call) {
+    /// `order` goes up with each request, which ids need not.
+    fn answer(&self, order: u64, id: u64, call: Call) {
         let (result, job) = match self.call(call) {
             Ok(Answer::Value(result)) => (result, None),
-            Ok(Answer::Tree(result, listed)) => {
-                // Held until they are noted, so that no request made for these rows comes before.
-                let mut state = lock(&self.state);
-                self.send(json!({ "id": id, "result": result }));
-                let known = &mut state.listed;
-                for (dir, number) in listed {
-                    match number {
-                        Some(number) => known.insert(dir, number),
-                        None => known.remove(&dir),
-                    };
-                }
-                return;
-            }
+            Ok(Answer::Tree(result, listed)) => return self.send_tree(order, id, result, listed),
             Ok(Answer::Job(job)) => (json!({ "queued": true, "label": job.label() }), Some(job)),
             Err(error) => {
                 return self.send(json!({ "id": id, "error": format!("{error:#}") }));
@@ -229,12 +225,25 @@ impl<W: Write> Server<W> {
         }
     }
 
+    fn send_tree(&self, order: u64, id: u64, result: Value, listed: tree::Listed) {
+        // Held until they are noted, so that no request made for these rows comes before.
+        let mut state = lock(&self.state);
+        self.send(json!({ "id": id, "result": result }));
+        for (dir, number) in listed {
+            let known = state.listed.entry(dir).or_insert((order, number));
+            // Trees are read at the same time, and an earlier one can come later.
+            if known.0 <= order {
+                *known = (order, number);
+            }
+        }
+    }
+
     /// Of the directories that `paths` are in.
     fn known<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) -> Known {
         let listed = &lock(&self.state).listed;
         let mut known = Known::default();
         for dir in paths.into_iter().filter_map(|path| path.parent()) {
-            known.add(dir, listed.get(dir).copied());
+            known.add(dir, listed.get(dir).and_then(|(_, number)| *number));
         }
         known
     }
@@ -293,7 +302,17 @@ impl<W: Write> Server<W> {
                 dest,
                 conflict,
             } => {
-                let sources: Vec<_> = sources.iter().map(|path| absolute(path)).collect();
+                let sources: Vec<_> = sources
+                    .iter()
+                    .map(|path| match mode {
+                        // Keeps a `/` at the end, by which the system follows a link.
+                        Mode::Copy if path.is_dir() => {
+                            std::path::absolute(path).unwrap_or_else(|_| path.into())
+                        }
+                        // Moving takes the link itself. A file can't have one at the end.
+                        _ => absolute(path),
+                    })
+                    .collect();
                 let dest = absolute(&dest);
                 if conflict.is_none() {
                     let taken = ops::taken(&sources, &dest);
@@ -302,7 +321,8 @@ impl<W: Write> Server<W> {
                     }
                 }
                 let mut known = self.known(&sources);
-                known.add(&dest, lock(&self.state).listed.get(&dest).copied());
+                let listed = lock(&self.state).listed.get(&dest).copied();
+                known.add(&dest, listed.and_then(|(_, number)| number));
                 Job::Transfer {
                     mode,
                     sources,
@@ -375,13 +395,14 @@ impl<W: Write> Server<W> {
                 }
                 state.undo.extend(report.undo);
                 // What the job did may have moved those directories or put others in their place.
-                // The client lists them again. Anything else that was replaced stays refused until
-                // it does.
+                // Clear their numbers, but keep their order so a late older tree can't restore them.
                 let touched: HashSet<_> =
                     report.touched.iter().map(|path| absolute(path)).collect();
-                state
-                    .listed
-                    .retain(|dir, _| !dir.ancestors().any(|dir| touched.contains(dir)));
+                for (dir, (_, number)) in &mut state.listed {
+                    if number.is_some() && dir.ancestors().any(|dir| touched.contains(dir)) {
+                        *number = None;
+                    }
+                }
                 let moved: Vec<_> = report
                     .moved
                     .iter()
@@ -519,6 +540,144 @@ mod tests {
         client.finished();
         client.call("rename", json!({ "from": sub.join("a"), "name": "b" }));
         assert_eq!(client.finished()["errors"], json!([]));
+        client.stop();
+    }
+
+    #[test]
+    fn a_tree_requested_earlier_but_read_later_vouches_for_nothing() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, sub) = (temp.path(), temp.path().join("sub"));
+        fs::create_dir(&sub).unwrap();
+        fs::write(sub.join("x"), "").unwrap();
+        let server = Server {
+            config: Config::default(),
+            state: Mutex::new(State {
+                jobs: None,
+                requests: VecDeque::new(),
+                undo: Vec::new(),
+                listed: HashMap::new(),
+            }),
+            output: Mutex::new(io::sink()),
+        };
+        let tree = |order| {
+            let call = Call::Tree {
+                root: root.into(),
+                open: vec![sub.clone()],
+                reveal: None,
+                hidden: false,
+            };
+            server.answer(order, order, call);
+        };
+        let check = || server.known([&sub.join("x")]).check_all();
+        tree(2);
+        // Two directories created at the same tick of the clock can't always be told apart.
+        thread::sleep(std::time::Duration::from_millis(30));
+        fs::rename(&sub, root.join("kept")).unwrap();
+        fs::create_dir(&sub).unwrap();
+        tree(1);
+        assert!(check().is_err(), "the client shows the rows of the other");
+        tree(3);
+        assert!(check().is_ok());
+    }
+
+    #[test]
+    fn a_late_older_tree_cannot_restore_numbers_cleared_by_jobs() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let sub = root.join("sub");
+        let x = sub.join("x");
+        fs::create_dir(&sub).unwrap();
+        fs::write(&x, "old").unwrap();
+        let server = Server {
+            config: Config::default(),
+            state: Mutex::new(State {
+                jobs: None,
+                requests: VecDeque::new(),
+                undo: Vec::new(),
+                listed: HashMap::new(),
+            }),
+            output: Mutex::new(io::sink()),
+        };
+        // Read the first tree now, but hold back its reply.
+        let Answer::Tree(result, listed) = server
+            .tree(root, std::slice::from_ref(&sub), None, false)
+            .unwrap()
+        else {
+            unreachable!();
+        };
+        server.answer(
+            2,
+            2,
+            Call::Tree {
+                root: root.into(),
+                open: vec![sub.clone()],
+                reveal: None,
+                hidden: false,
+            },
+        );
+        let finish = |call| {
+            let Answer::Job(job) = server.call(call).unwrap() else {
+                unreachable!();
+            };
+            let report = job.run(&Default::default(), &mut |_| {});
+            assert!(report.errors.is_empty(), "{:?}", report.errors);
+            server.report(Event::Finished(report));
+        };
+        finish(Call::Rename {
+            from: sub.clone(),
+            name: "kept".into(),
+        });
+        finish(Call::Create {
+            dir: root.into(),
+            name: "sub/".into(),
+        });
+        finish(Call::Create {
+            dir: sub.clone(),
+            name: "x".into(),
+        });
+
+        server.send_tree(1, 1, result, listed);
+        finish(Call::Rename {
+            from: x,
+            name: "y".into(),
+        });
+        assert!(sub.join("y").is_file());
+        assert_eq!(fs::read(root.join("kept/x")).unwrap(), b"old");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copies_what_a_link_leads_to_only_with_a_trailing_slash() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = |name: &str| temp.path().join(name);
+        fs::create_dir_all(path("real")).unwrap();
+        fs::write(path("real/x"), "").unwrap();
+        std::os::unix::fs::symlink(path("real"), path("link")).unwrap();
+        let mut client = Client::start();
+        // Each to a directory of its own, as undoing a copy needs the trash.
+        for (to, mode, source, is_link) in [
+            ("1", "copy", "link", true),
+            ("2", "copy", "link/", false),
+            ("3", "move", "link/", true),
+        ] {
+            fs::create_dir(path(to)).unwrap();
+            client.call(
+                "transfer",
+                json!({ "mode": mode, "sources": [path(source)], "dest": path(to) }),
+            );
+            assert_eq!(client.finished()["errors"], json!([]), "{mode} {source}");
+            let copy = path(to).join("link");
+            assert_eq!(copy.is_symlink(), is_link, "{mode} {source}");
+            assert!(copy.join("x").exists());
+            assert!(path("real/x").exists());
+        }
+        // A file is one, whatever is at the end.
+        client.call(
+            "transfer",
+            json!({ "mode": "copy", "sources": [path("real/x/")], "dest": path("1") }),
+        );
+        assert_eq!(client.finished()["errors"], json!([]));
+        assert!(path("1/x").exists());
         client.stop();
     }
 
