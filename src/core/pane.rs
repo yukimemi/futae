@@ -1,4 +1,4 @@
-//! Directory listing, cursor and marks.
+//! Directory listing, cursor and marks. Directories can be opened in place, as a tree.
 
 use std::{
     cmp::Ordering,
@@ -11,7 +11,11 @@ use std::{
 
 use serde::Deserialize;
 
-use super::place::{self, Known, Number};
+use super::{
+    names::Rename,
+    place::{self, Known, Number},
+    tree::{Listed, Row},
+};
 
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -110,74 +114,181 @@ pub fn is_hidden(name: &str, _: &fs::Metadata) -> bool {
 
 pub struct Pane {
     pub dir: PathBuf,
-    /// Of `dir` as it was when `entries` were read.
-    pub number: Option<Number>,
-    pub entries: Vec<Entry>,
+    pub rows: Vec<Row>,
     pub cursor: usize,
     pub marks: HashSet<usize>,
     pub visual_anchor: Option<usize>,
+    /// What to show in place. The rows follow once they are read.
+    pub open: HashSet<PathBuf>,
+    /// The directories the rows are from, as they were when those were read.
+    listed: HashMap<PathBuf, Option<Number>>,
     /// Where the cursor was in directories visited before.
-    visited: HashMap<PathBuf, Arc<str>>,
+    visited: HashMap<PathBuf, PathBuf>,
 }
 
 impl Pane {
     pub fn new(dir: PathBuf) -> Self {
         Self {
             dir,
-            number: None,
-            entries: Vec::new(),
+            rows: Vec::new(),
             cursor: 0,
             marks: HashSet::new(),
             visual_anchor: None,
+            open: HashSet::new(),
+            listed: HashMap::new(),
             visited: HashMap::new(),
         }
     }
 
     /// Replaces the listing. Within the same directory the cursor and marks follow their files.
-    /// `focus` names the entry to land on, such as the directory just left.
-    pub fn set_listing(&mut self, dir: PathBuf, entries: Vec<Entry>, focus: Option<&str>) {
+    /// `focus` is the entry to land on, such as the directory just left.
+    pub fn set_listing(
+        &mut self,
+        dir: PathBuf,
+        (rows, listed): (Vec<Row>, Listed),
+        focus: Option<&Path>,
+    ) {
         let same_dir = dir == self.dir;
-        if let Some(name) = self.current().map(|entry| entry.name.clone()) {
-            self.visited.insert(self.dir.clone(), name);
+        if let Some(path) = self.current().map(|entry| entry.path.clone()) {
+            self.visited.insert(self.dir.clone(), path);
         }
-        let marked: HashSet<Arc<str>> = if same_dir {
+        let marked: HashSet<PathBuf> = if same_dir {
             self.marks
                 .iter()
-                .filter_map(|&ix| Some(self.entries.get(ix)?.name.clone()))
+                .filter_map(|&ix| Some(self.rows.get(ix)?.entry.path.clone()))
                 .collect()
         } else {
             HashSet::new()
         };
-        let position = |name: &str| entries.iter().position(|entry| &*entry.name == name);
+        let position = |path: &Path| rows.iter().position(|row| row.entry.path == path);
         let fallback = if same_dir { self.cursor } else { 0 };
         self.cursor = focus
             .and_then(position)
-            .or_else(|| self.visited.get(&dir).and_then(|name| position(name)))
+            .or_else(|| self.visited.get(&dir).and_then(|path| position(path)))
             .unwrap_or(fallback)
-            .min(entries.len().saturating_sub(1));
+            .min(rows.len().saturating_sub(1));
         self.marks = if marked.is_empty() {
             HashSet::new()
         } else {
-            let named = entries
+            let still = rows
                 .iter()
                 .enumerate()
-                .filter(|(_, entry)| marked.contains(&entry.name));
-            named.map(|(ix, _)| ix).collect()
+                .filter(|(_, row)| marked.contains(&row.entry.path));
+            still.map(|(ix, _)| ix).collect()
         };
         self.visual_anchor = None;
         self.dir = dir;
-        self.entries = entries;
+        self.rows = rows;
+        self.listed = listed.into_iter().collect();
     }
 
-    /// The directory the entries are in, for an operation on them.
-    pub fn known(&self) -> Known {
+    /// The directories the rows are from.
+    pub fn dirs(&self) -> impl Iterator<Item = &PathBuf> {
+        self.listed.keys()
+    }
+
+    pub fn shows(&self, dir: &Path) -> bool {
+        self.listed.contains_key(dir)
+    }
+
+    /// Of one of `dirs`, as it was when it was read.
+    pub fn number(&self, dir: &Path) -> Option<Number> {
+        self.listed.get(dir).copied().flatten()
+    }
+
+    /// The directories `paths` are in, for an operation on them.
+    pub fn known<'a>(&self, paths: impl IntoIterator<Item = &'a PathBuf>) -> Known {
         let mut known = Known::default();
-        known.add(&self.dir, self.number);
+        for dir in paths.into_iter().filter_map(|path| path.parent()) {
+            known.add(dir, self.number(dir));
+        }
         known
     }
 
     pub fn current(&self) -> Option<&Entry> {
-        self.entries.get(self.cursor)
+        self.rows.get(self.cursor).map(|row| &row.entry)
+    }
+
+    /// Where new files go: next to the cursor, or into the directory it is on if that is open.
+    /// Without open directories that is always `dir`.
+    pub fn destination(&self) -> &Path {
+        match self.rows.get(self.cursor) {
+            Some(row) if self.open.contains(&row.entry.path) => &row.entry.path,
+            Some(row) => row.entry.path.parent().unwrap_or(&self.dir),
+            None => &self.dir,
+        }
+    }
+
+    /// Opens or closes the directory under the cursor. Returns whether there is one.
+    pub fn toggle_open(&mut self) -> bool {
+        let Some(path) = self
+            .current()
+            .filter(|entry| entry.is_dir)
+            .map(|entry| entry.path.clone())
+        else {
+            return false;
+        };
+        self.commit_visual();
+        if !self.open.remove(&path) {
+            self.open.insert(path);
+        }
+        true
+    }
+
+    /// Closes the directory under the cursor, or else the one it is in, which gets the cursor.
+    /// Returns whether one was open.
+    pub fn close_dir(&mut self) -> bool {
+        let Some(row) = self.rows.get(self.cursor) else {
+            return false;
+        };
+        let ix = if self.open.contains(&row.entry.path) {
+            self.cursor
+        } else {
+            let above = &self.rows[..self.cursor];
+            match above.iter().rposition(|other| other.depth < row.depth) {
+                Some(ix) => ix,
+                None => return false,
+            }
+        };
+        self.commit_visual();
+        self.cursor = ix;
+        self.open.remove(&self.rows[ix].entry.path);
+        true
+    }
+
+    pub fn close_all(&mut self) {
+        self.commit_visual();
+        self.open.clear();
+        let mut above = self.rows.iter().take(self.cursor + 1);
+        self.cursor = above.rposition(|row| row.depth == 0).unwrap_or(0);
+    }
+
+    /// Opens what is between `dir` and `path`, so that `path` is shown.
+    pub fn open_to(&mut self, dir: &Path, path: &Path) {
+        let between = path
+            .ancestors()
+            .skip(1)
+            .take_while(|above| *above != dir && above.starts_with(dir));
+        self.open.extend(between.map(Path::to_path_buf));
+    }
+
+    /// Lets the open directories follow what was moved.
+    pub fn follow(&mut self, moved: &[Rename]) {
+        if moved.is_empty() {
+            return;
+        }
+        let open = std::mem::take(&mut self.open);
+        let followed = open.into_iter().map(|mut path| {
+            for (from, to) in moved {
+                if path == *from {
+                    path = to.clone();
+                } else if let Ok(below) = path.strip_prefix(from) {
+                    path = to.join(below);
+                }
+            }
+            path
+        });
+        self.open = followed.collect();
     }
 
     pub fn move_by(&mut self, delta: isize) {
@@ -185,7 +296,7 @@ impl Pane {
     }
 
     pub fn move_to(&mut self, ix: usize) {
-        self.cursor = ix.min(self.entries.len().saturating_sub(1));
+        self.cursor = ix.min(self.rows.len().saturating_sub(1));
     }
 
     pub fn is_selected(&self, ix: usize) -> bool {
@@ -198,7 +309,7 @@ impl Pane {
     pub fn toggle_mark(&mut self) {
         if self.visual_anchor.is_some() {
             self.commit_visual();
-        } else if self.cursor < self.entries.len() {
+        } else if self.cursor < self.rows.len() {
             if !self.marks.remove(&self.cursor) {
                 self.marks.insert(self.cursor);
             }
@@ -208,13 +319,13 @@ impl Pane {
 
     pub fn mark_all(&mut self) {
         self.visual_anchor = None;
-        self.marks = (0..self.entries.len()).collect();
+        self.marks = (0..self.rows.len()).collect();
     }
 
     pub fn toggle_visual(&mut self) {
         if self.visual_anchor.is_some() {
             self.commit_visual();
-        } else if !self.entries.is_empty() {
+        } else if !self.rows.is_empty() {
             self.visual_anchor = Some(self.cursor);
         }
     }
@@ -244,7 +355,11 @@ impl Pane {
         if self.is_selected(ix) {
             self.selected()
         } else {
-            self.entries.get(ix).into_iter().collect()
+            self.rows
+                .get(ix)
+                .map(|row| &row.entry)
+                .into_iter()
+                .collect()
         }
     }
 
@@ -258,22 +373,36 @@ impl Pane {
         }
     }
 
+    /// The marked entries and those in the range.
+    pub fn marked(&self) -> impl Iterator<Item = &Row> {
+        let rows = self.rows.iter().enumerate();
+        rows.filter(|(ix, _)| self.is_selected(*ix))
+            .map(|(_, row)| row)
+    }
+
+    /// Of those, the ones that are not in another one, as they go with that.
     pub fn selected(&self) -> Vec<&Entry> {
         if self.marks.is_empty() && self.visual_anchor.is_none() {
             return Vec::new();
         }
-        let selected = self
-            .entries
-            .iter()
-            .enumerate()
-            .filter(|(ix, _)| self.is_selected(*ix));
-        selected.map(|(_, entry)| entry).collect()
+        let mut selected: Vec<&Entry> = Vec::new();
+        for row in self.marked() {
+            // What is in a directory comes right after it.
+            let inside = selected
+                .last()
+                .is_some_and(|last| last.is_dir && row.entry.path.starts_with(&last.path));
+            if !inside {
+                selected.push(&row.entry);
+            }
+        }
+        selected
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::tree;
 
     fn names(dir: &Path, options: ListOptions) -> Vec<String> {
         list(dir, options)
@@ -321,9 +450,9 @@ mod tests {
             fs::write(root.path().join(name), "").unwrap();
         }
         let dir = root.path().to_path_buf();
-        let read = || list(&dir, ListOptions::default()).unwrap();
+        let read = || tree::rows(&dir, &HashSet::new(), None, ListOptions::default()).unwrap();
         let mut pane = Pane::new(dir.clone());
-        pane.set_listing(dir.clone(), read(), Some("b10"));
+        pane.set_listing(dir.clone(), read(), Some(&dir.join("b10")));
         pane.toggle_mark();
         assert_eq!(&*pane.current().unwrap().name, "c");
 
@@ -336,9 +465,70 @@ mod tests {
         );
 
         // Coming back to a directory finds the cursor where it was.
-        pane.set_listing("/elsewhere".into(), Vec::new(), None);
+        pane.set_listing("/elsewhere".into(), Default::default(), None);
         pane.set_listing(dir.clone(), read(), None);
         assert_eq!(&*pane.current().unwrap().name, "c");
         assert!(pane.marks.is_empty());
+    }
+
+    #[test]
+    fn directories_open_and_close_in_place() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        for dir in ["a/deep", "b"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        for file in ["a/deep/x", "a/y", "z"] {
+            fs::write(root.join(file), "").unwrap();
+        }
+        let mut pane = Pane::new(root.into());
+        let read = |pane: &mut Pane| {
+            let rows = tree::rows(root, &pane.open, None, ListOptions::default()).unwrap();
+            pane.set_listing(root.into(), rows, None);
+            let names = pane.rows.iter().map(|row| &*row.entry.name);
+            names.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(read(&mut pane), "a b z");
+        assert_eq!(pane.destination(), root);
+        pane.open_to(root, &root.join("a/deep/x"));
+        assert_eq!(read(&mut pane), "a deep x y b z");
+        assert_eq!(pane.destination(), root.join("a"));
+        pane.move_to(3);
+        assert_eq!(pane.destination(), root.join("a"));
+        pane.move_to(4);
+        assert_eq!(pane.destination(), root);
+
+        // What is in a marked directory goes with it.
+        pane.mark_all();
+        let names = |entries: Vec<&Entry>| {
+            let names = entries.iter().map(|entry| &*entry.name);
+            names.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(names(pane.selected()), "a b z");
+        pane.escape();
+        for ix in [1, 2, 3] {
+            pane.marks.insert(ix);
+        }
+        assert_eq!(names(pane.selected()), "deep y");
+        assert_eq!(pane.marked().count(), 3);
+
+        // Out of `x` one directory at a time, also before the rows are read again.
+        pane.move_to(2);
+        assert!(pane.close_dir());
+        assert_eq!(&*pane.current().unwrap().name, "deep");
+        assert!(pane.close_dir());
+        assert_eq!(&*pane.current().unwrap().name, "a");
+        assert!(!pane.close_dir());
+        assert_eq!(read(&mut pane), "a b z");
+
+        // An open directory stays open when it is renamed.
+        assert!(pane.toggle_open());
+        fs::rename(root.join("a"), root.join("c")).unwrap();
+        pane.follow(&[(root.join("a"), root.join("c"))]);
+        assert_eq!(read(&mut pane), "b c deep y z");
+        pane.move_to(3);
+        pane.close_all();
+        assert_eq!(&*pane.current().unwrap().name, "c");
+        assert_eq!(read(&mut pane), "b c z");
     }
 }

@@ -275,10 +275,12 @@ impl Filer {
             return;
         }
         let pane = &self.sides[self.active].pane;
-        let (before, after) = pane.entries.split_at(pane.cursor.min(pane.entries.len()));
+        let (before, after) = pane.rows.split_at(pane.cursor.min(pane.rows.len()));
         let is_image = |entry: &&Entry| !entry.is_dir && preview::is_image_name(&entry.path);
-        let before = before.iter().rev().take(AHEAD_ROWS).filter(is_image);
-        let after = after.iter().skip(1).take(AHEAD_ROWS).filter(is_image);
+        let before = before.iter().rev().take(AHEAD_ROWS);
+        let after = after.iter().skip(1).take(AHEAD_ROWS);
+        let before = before.map(|row| &row.entry).filter(is_image);
+        let after = after.map(|row| &row.entry).filter(is_image);
         // Two where the cursor is going, one where it came from.
         let (up, down) = if preview.upwards { (2, 1) } else { (1, 2) };
         let (before, after) = (before.take(up), after.take(down));
