@@ -351,8 +351,10 @@ impl Filer {
         for side in 0..2 {
             self.sides[side].pane.follow(&report.moved);
             match focus.take_if(|_| side == self.active) {
+                // Not `load`, which would open directories closed since.
                 Some(path) => {
-                    self.load(side, self.sides[side].pane.dir.clone(), Some(path), cx);
+                    let dir = self.sides[side].pane.dir.clone();
+                    self.start_load(side, dir, Some(path), false, cx);
                 }
                 None => self.reload_side(side, cx),
             }

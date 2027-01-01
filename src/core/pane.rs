@@ -186,6 +186,7 @@ impl Pane {
     }
 
     /// The directories the rows are from.
+    #[cfg(windows)]
     pub fn dirs(&self) -> impl Iterator<Item = &PathBuf> {
         self.listed.keys()
     }
@@ -216,10 +217,15 @@ impl Pane {
     /// Without open directories that is always `dir`.
     pub fn destination(&self) -> &Path {
         match self.rows.get(self.cursor) {
-            Some(row) if self.open.contains(&row.entry.path) => &row.entry.path,
+            Some(row) if self.is_open(&row.entry) => &row.entry.path,
             Some(row) => row.entry.path.parent().unwrap_or(&self.dir),
             None => &self.dir,
         }
+    }
+
+    /// Also before the rows say so. A file can have taken the place of an open directory.
+    fn is_open(&self, entry: &Entry) -> bool {
+        entry.is_dir && self.open.contains(&entry.path)
     }
 
     /// Opens or closes the directory under the cursor. Returns whether there is one.
@@ -244,7 +250,7 @@ impl Pane {
         let Some(row) = self.rows.get(self.cursor) else {
             return false;
         };
-        let ix = if self.open.contains(&row.entry.path) {
+        let ix = if self.is_open(&row.entry) {
             self.cursor
         } else {
             let above = &self.rows[..self.cursor];
@@ -320,9 +326,18 @@ impl Pane {
         }
     }
 
+    /// Not what a link leads to: that is elsewhere, and doesn't go with the link.
     pub fn mark_all(&mut self) {
         self.visual_anchor = None;
-        self.marks = (0..self.rows.len()).collect();
+        let mut link = None;
+        let rows = self.rows.iter().enumerate().filter(|(_, row)| {
+            if link.is_some_and(|depth| row.depth > depth) {
+                return false;
+            }
+            link = row.entry.is_link.then_some(row.depth);
+            true
+        });
+        self.marks = rows.map(|(ix, _)| ix).collect();
     }
 
     pub fn toggle_visual(&mut self) {
@@ -544,5 +559,44 @@ mod tests {
         pane.close_all();
         assert_eq!(&*pane.current().unwrap().name, "c");
         assert_eq!(read(&mut pane), "b c z");
+
+        // A file in the place of an open directory is not one.
+        assert!(pane.toggle_open());
+        fs::remove_dir_all(root.join("c")).unwrap();
+        fs::write(root.join("c"), "").unwrap();
+        assert_eq!(read(&mut pane), "b c z");
+        assert_eq!(pane.destination(), root);
+        assert!(!pane.close_dir());
+    }
+
+    #[test]
+    fn marking_everything_stops_at_links() {
+        let row = |path: &str, is_dir: bool, is_link: bool| Row {
+            entry: Entry {
+                name: path.into(),
+                path: path.into(),
+                is_dir,
+                is_link,
+                size: 0,
+                modified: None,
+            },
+            depth: path.matches('/').count(),
+            open: is_dir,
+            error: None,
+        };
+        let mut pane = Pane::new("".into());
+        pane.rows = vec![
+            row("dir", true, false),
+            row("dir/link", true, true),
+            row("dir/link/deep", true, false),
+            row("dir/link/deep/x", false, false),
+            row("dir/y", false, false),
+            row("z", false, false),
+        ];
+        pane.mark_all();
+        let marked: Vec<_> = pane.marked().map(|row| &*row.entry.name).collect();
+        assert_eq!(marked, ["dir", "dir/link", "dir/y", "z"]);
+        let selected: Vec<_> = pane.selected().iter().map(|entry| &*entry.name).collect();
+        assert_eq!(selected, ["dir", "z"]);
     }
 }
